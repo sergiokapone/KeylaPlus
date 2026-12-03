@@ -1,0 +1,562 @@
+// KeylaPlus - портативний перемикач розкладки + виправлення тексту, набраного не в тій розкладці.
+// C# 5 (csc з .NET Framework 4). Збірка: build.cmd. Налаштування: KeylaPlus.ini поруч з exe.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class P
+{
+    // ---------- WinAPI ----------
+    delegate IntPtr HookProc(int n, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct KBD { public uint vk, scan, flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTU { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTU u; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc p, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int n, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inp, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] static extern int GetKeyboardLayoutList(int n, IntPtr[] list);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern short VkKeyScanEx(char c, IntPtr hkl);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyEx(uint code, uint type, IntPtr hkl);
+    [DllImport("user32.dll")] static extern int ToUnicodeEx(uint vk, uint scan, byte[] state, [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder buf, int len, uint flags, IntPtr hkl);
+    [DllImport("user32.dll")] static extern short GetKeyState(int vk);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+
+    // ---------- Налаштування ----------
+    static string Dir = AppDomain.CurrentDomain.BaseDirectory;
+    static string IniPath = Path.Combine(Dir, "KeylaPlus.ini");
+    static readonly string[] LangCodes = { "EN", "RU", "UA" };
+    static readonly int[] LangIds = { 0x409, 0x419, 0x422 };
+    static readonly string[] KeyNames = { "", "CapsLock", "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt" };
+    static string[] LangKey = { "CapsLock", "LShift", "LCtrl" };
+    static string ConvertName = "Pause";
+    static int CapsLang, TapMs = 700;
+    static uint ConvertVk = 0x13; // Pause
+    static Dictionary<uint, int> TapMap = new Dictionary<uint, int>(); // vk модифікатора -> мова
+    static List<int> Cycle = new List<int>();
+
+    static uint NameVk(string n)
+    {
+        switch (n)
+        {
+            case "CapsLock": return 0x14;
+            case "LShift": return 0xA0; case "RShift": return 0xA1;
+            case "LCtrl": return 0xA2; case "RCtrl": return 0xA3;
+            case "LAlt": return 0xA4; case "RAlt": return 0xA5;
+        }
+        return 0;
+    }
+
+    static void SaveCfg()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("; KeylaPlus. Клавіші: CapsLock LShift RShift LCtrl RCtrl LAlt RAlt (порожнє = не використовувати).\r\n[Keys]\r\n");
+        for (int i = 0; i < 3; i++) sb.Append(LangCodes[i] + "=" + LangKey[i] + "\r\n");
+        sb.Append("; Клавіша виправлення: останнє слово, а якщо його немає - виділений текст.\r\nConvert=" + ConvertName + "\r\n");
+        sb.Append("; Автовиправлення слів при пробілі (1 - так, 0 - ні).\r\nAuto=" + (Auto ? 1 : 0) + "\r\n");
+        sb.Append("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs=" + TapMs + "\r\n");
+        File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
+    }
+
+    static void LoadCfg()
+    {
+        if (!File.Exists(IniPath)) SaveCfg();
+        Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string line in File.ReadAllLines(IniPath, Encoding.UTF8))
+        {
+            string s = line.Trim();
+            if (s.Length == 0 || s[0] == ';' || s[0] == '[') continue;
+            int i = s.IndexOf('=');
+            if (i > 0) d[s.Substring(0, i).Trim()] = s.Substring(i + 1).Trim();
+        }
+        string v;
+        for (int i = 0; i < 3; i++) if (d.TryGetValue(LangCodes[i], out v)) LangKey[i] = v;
+        if (d.TryGetValue("TapMs", out v)) int.TryParse(v, out TapMs);
+        if (d.TryGetValue("Auto", out v)) Auto = (v == "1");
+        if (d.TryGetValue("Convert", out v) && v.Length > 0)
+        { try { ConvertVk = (uint)(int)Enum.Parse(typeof(Keys), v, true); ConvertName = v; } catch { } }
+        TapMap.Clear(); CapsLang = 0; Cycle.Clear();
+        for (int i = 0; i < 3; i++)
+        {
+            uint vk = NameVk(LangKey[i]);
+            if (vk == 0x14) CapsLang = LangIds[i]; else if (vk != 0) TapMap[vk] = LangIds[i];
+            if (vk != 0 && !Cycle.Contains(LangIds[i])) Cycle.Add(LangIds[i]);
+        }
+    }
+
+    static void ShowSettings()
+    {
+        Form f = new Form(); f.Text = "Налаштування KeylaPlus"; f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        f.StartPosition = FormStartPosition.CenterScreen; f.MaximizeBox = false; f.MinimizeBox = false; f.ClientSize = new Size(330, 200);
+        string[] full = { "EN - англійська (США)", "RU - російська", "UA - українська" };
+        ComboBox[] cb = new ComboBox[3];
+        for (int i = 0; i < 3; i++)
+        {
+            Label lb = new Label(); lb.Text = full[i]; lb.SetBounds(12, 18 + i * 32, 160, 20); f.Controls.Add(lb);
+            cb[i] = new ComboBox(); cb[i].DropDownStyle = ComboBoxStyle.DropDownList; cb[i].SetBounds(178, 14 + i * 32, 140, 24);
+            cb[i].Items.AddRange(KeyNames); cb[i].SelectedItem = LangKey[i]; if (cb[i].SelectedIndex < 0) cb[i].SelectedIndex = 0;
+            f.Controls.Add(cb[i]);
+        }
+        Label lc = new Label(); lc.Text = "Виправити текст"; lc.SetBounds(12, 18 + 3 * 32, 160, 20); f.Controls.Add(lc);
+        ComboBox cc = new ComboBox(); cc.DropDownStyle = ComboBoxStyle.DropDownList; cc.SetBounds(178, 14 + 3 * 32, 140, 24);
+        new ToolTip().SetToolTip(cc, "Останнє набране слово, а якщо його немає - виділений текст");
+        cc.Items.AddRange(new object[] { "Pause", "Scroll", "F9", "F10", "F11", "F12" });
+        cc.SelectedItem = ConvertName; if (cc.SelectedIndex < 0) cc.SelectedIndex = 0; f.Controls.Add(cc);
+        CheckBox ca = new CheckBox(); ca.Text = "Автоматично виправляти слово при пробілі"; ca.Checked = Auto; ca.SetBounds(12, 148, 310, 22); f.Controls.Add(ca);
+        new ToolTip().SetToolTip(ca, "Якщо слово хибне в поточній мові, а в іншій розкладці стає правильним (словники Windows), воно перенабирається саме");
+        f.ClientSize = new Size(330, 232);
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 190, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 190, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        f.CancelButton = no; f.AcceptButton = ok;
+        ok.Click += delegate
+        {
+            List<string> used = new List<string>();
+            for (int i = 0; i < 3; i++)
+            {
+                string s = (string)cb[i].SelectedItem;
+                if (s.Length > 0 && used.Contains(s)) { MessageBox.Show("Клавіша " + s + " вказана двічі."); return; }
+                used.Add(s);
+            }
+            for (int i = 0; i < 3; i++) LangKey[i] = (string)cb[i].SelectedItem;
+            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked;
+            SaveCfg(); LoadCfg(); f.DialogResult = DialogResult.OK;
+        };
+        f.TopMost = true; f.ShowDialog(); f.Dispose();
+    }
+
+    // ---------- Розкладки ----------
+    static IntPtr FindHkl(int lang)
+    {
+        int n = GetKeyboardLayoutList(0, null);
+        IntPtr[] a = new IntPtr[n];
+        GetKeyboardLayoutList(n, a);
+        foreach (IntPtr h in a) if (((long)h & 0xFFFF) == lang) return h;
+        return IntPtr.Zero;
+    }
+    static int CurLang()
+    {
+        uint pid; uint th = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        return (int)((long)GetKeyboardLayout(th) & 0xFFFF);
+    }
+    static void SwitchTo(int lang)
+    {
+        IntPtr h = FindHkl(lang);
+        if (h == IntPtr.Zero) return;
+        PostMessage(GetForegroundWindow(), 0x0050, IntPtr.Zero, h); // WM_INPUTLANGCHANGEREQUEST
+    }
+    static int NextLang(int cur)
+    {
+        if (Cycle.Count == 0) return cur;
+        int i = Cycle.IndexOf(cur);
+        return Cycle[(i + 1) % Cycle.Count];
+    }
+
+    // ---------- Надсилання клавіш ----------
+    static INPUT KeyIn(ushort vk, ushort scan, bool up, bool useScan, bool ext)
+    {
+        INPUT i = new INPUT(); i.type = 1;
+        i.u.ki.vk = useScan ? (ushort)0 : vk; i.u.ki.scan = scan;
+        i.u.ki.flags = (uint)((up ? 2 : 0) | (useScan ? 8 : 0) | (ext ? 1 : 0));
+        return i;
+    }
+    static void Send(List<INPUT> l) { if (l.Count > 0) SendInput((uint)l.Count, l.ToArray(), Marshal.SizeOf(typeof(INPUT))); }
+    static void Tap(ushort vk) { List<INPUT> l = new List<INPUT>(); l.Add(KeyIn(vk, 0, false, false, false)); l.Add(KeyIn(vk, 0, true, false, false)); Send(l); }
+    static void Combo(ushort mod, ushort vk)
+    {
+        List<INPUT> l = new List<INPUT>();
+        l.Add(KeyIn(mod, 0, false, false, false)); l.Add(KeyIn(vk, 0, false, false, false));
+        l.Add(KeyIn(vk, 0, true, false, false)); l.Add(KeyIn(mod, 0, true, false, false));
+        Send(l);
+    }
+
+    // ---------- Буфер набраних клавіш ----------
+    class Rec { public ushort scan; public bool shift; }
+    static List<Rec> Buf = new List<Rec>();
+    static readonly object BufLock = new object();
+    static void BufClear() { lock (BufLock) Buf.Clear(); }
+
+    // ---------- Хуки ----------
+    static IntPtr hKb, hMs;
+    static HookProc kbProc = KbProc, msProc = MsProc;
+    static HashSet<uint> down = new HashSet<uint>();
+    static HashSet<uint> swallowUp = new HashSet<uint>();
+    static uint tapVk; // модифікатор, натиснутий сам по собі (0 - нема)
+    static uint tapTime;
+
+    static bool IsShift(uint v) { return v == 0x10 || v == 0xA0 || v == 0xA1; }
+    static bool IsCtrl(uint v) { return v == 0x11 || v == 0xA2 || v == 0xA3; }
+    static bool IsAlt(uint v) { return v == 0x12 || v == 0xA4 || v == 0xA5; }
+    static bool IsWin(uint v) { return v == 0x5B || v == 0x5C; }
+    static bool Held(Func<uint, bool> f) { foreach (uint v in down) if (f(v)) return true; return false; }
+
+    static IntPtr MsProc(int n, IntPtr w, IntPtr l)
+    {
+        if (n >= 0)
+        {
+            int m = (int)w;
+            if (m == 0x201 || m == 0x204 || m == 0x207) { tapVk = 0; BufClear(); }
+        }
+        return CallNextHookEx(hMs, n, w, l);
+    }
+
+    static IntPtr KbProc(int n, IntPtr w, IntPtr l)
+    {
+        if (n >= 0)
+        {
+            KBD k = (KBD)Marshal.PtrToStructure(l, typeof(KBD));
+            if ((k.flags & 0x10) == 0) // не наші власні (інжектовані) натискання
+            {
+                int m = (int)w;
+                bool isDown = (m == 0x100 || m == 0x104);
+                try { if (Handle(k, isDown)) return (IntPtr)1; } catch { }
+            }
+        }
+        return CallNextHookEx(hKb, n, w, l);
+    }
+
+    static bool Handle(KBD k, bool isDown)
+    {
+        uint vk = k.vk;
+        if (!isDown)
+        {
+            down.Remove(vk);
+            if (swallowUp.Remove(vk)) return true;
+            int lang;
+            if (tapVk == vk && down.Count == 0 && unchecked(k.time - tapTime) <= (uint)TapMs && TapMap.TryGetValue(vk, out lang))
+            {
+                if (IsAlt(vk)) Tap(0xE8); // щоб одиночний Alt не відкрив меню програми
+                SwitchTo(lang);
+            }
+            tapVk = 0;
+            return false;
+        }
+
+        bool repeat = down.Contains(vk);
+
+        // CapsLock - перемикає на свою мову і ніколи не вмикає Caps
+        if (vk == 0x14 && CapsLang != 0)
+        {
+            if (!repeat) { down.Add(vk); SwitchTo(CapsLang); BufClear(); }
+            swallowUp.Add(vk);
+            return true;
+        }
+
+        if (IsShift(vk) || IsCtrl(vk) || IsAlt(vk))
+        {
+            if (!repeat)
+            {
+                tapVk = (down.Count == 0) ? vk : 0;
+                tapTime = k.time;
+                down.Add(vk);
+            }
+            return false;
+        }
+        down.Add(vk);
+        tapVk = 0;
+        if (IsWin(vk)) return false;
+
+        if (vk == ConvertVk)
+        {
+            swallowUp.Add(vk);
+            if (!repeat) { Thread t = new Thread(DoConvert); t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start(); }
+            return true;
+        }
+
+        if (Held(IsCtrl) || Held(IsAlt) || Held(IsWin)) { BufClear(); return false; }
+
+        bool shift = Held(IsShift);
+        lock (BufLock)
+        {
+            if (vk == 0x08) { if (Buf.Count > 0) Buf.RemoveAt(Buf.Count - 1); }
+            else if (vk == 0x20)
+            {
+                if (Buf.Count > 0)
+                {
+                    bool first = Buf[Buf.Count - 1].scan != 0x39;
+                    Buf.Add(new Rec { scan = 0x39, shift = false });
+                    if (Auto && first)
+                    {
+                        List<Rec> snap = new List<Rec>(Buf);
+                        Thread t = new Thread(delegate() { AutoCheck(snap); }); t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
+                    }
+                }
+            }
+            else if ((vk >= 0x30 && vk <= 0x5A) || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDF) || vk == 0xE2)
+            {
+                if (Buf.Count > 0 && Buf[Buf.Count - 1].scan == 0x39) Buf.Clear(); // новий рядок слів
+                Buf.Add(new Rec { scan = (ushort)k.scan, shift = shift });
+                if (Buf.Count > 80) Buf.RemoveAt(0);
+            }
+            else Buf.Clear();
+        }
+        return false;
+    }
+
+    // ---------- Виправлення ----------
+    static void DoConvert()
+    {
+        try
+        {
+            if (Cycle.Count < 2) return;
+            List<Rec> b; lock (BufLock) b = new List<Rec>(Buf);
+            int cur = CurLang();
+            if (b.Count > 0) ConvertTyped(b, cur); else ConvertSelection(cur);
+        }
+        catch { }
+    }
+
+    static bool WaitLang(int lang)
+    {
+        for (int i = 0; i < 40; i++) { if (CurLang() == lang) return true; Thread.Sleep(15); }
+        return false;
+    }
+
+    // ---------- Автовиправлення (словники перевірки правопису Windows) ----------
+    [ComImport, Guid("8E018A9D-2415-4677-BF08-794EA61F94BB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISpellCheckerFactory
+    {
+        IntPtr get_SupportedLanguages();
+        [return: MarshalAs(UnmanagedType.Bool)] bool IsSupported([MarshalAs(UnmanagedType.LPWStr)] string lang);
+        [return: MarshalAs(UnmanagedType.Interface)] ISpellChecker CreateSpellChecker([MarshalAs(UnmanagedType.LPWStr)] string lang);
+    }
+    [ComImport, Guid("B6FD0B71-E2BC-4653-8D05-F197E412770B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISpellChecker
+    {
+        string get_LanguageTag();
+        [return: MarshalAs(UnmanagedType.Interface)] IEnumSpellingError Check([MarshalAs(UnmanagedType.LPWStr)] string text);
+    }
+    [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumSpellingError { [PreserveSig] int Next([MarshalAs(UnmanagedType.Interface)] out object e); }
+
+    static bool Auto;
+    static string SpellTag(int lang) { return lang == 0x409 ? "en-US" : lang == 0x419 ? "ru-RU" : lang == 0x422 ? "uk-UA" : null; }
+
+    static string BufToText(List<Rec> b, int count, int lang)
+    {
+        IntPtr h = FindHkl(lang); StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++)
+        {
+            Rec r = b[i]; uint vk = MapVirtualKeyEx(r.scan, 3, h);
+            byte[] ks = new byte[256]; if (r.shift) ks[0x10] = 0x80;
+            StringBuilder o = new StringBuilder(8);
+            if (ToUnicodeEx(vk, r.scan, ks, o, 8, 4, h) == 1) sb.Append(o[0]); else sb.Append('?');
+        }
+        return sb.ToString();
+    }
+
+    // true - слово правильне (або перевірити не можемо / нема літер)
+    static bool WordOk(ISpellCheckerFactory f, string w, int lang, out bool hasLetters)
+    {
+        w = w.Trim(' ', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '-', '/', '\\', '[', ']', '{', '}', '<', '>', '`', '~');
+        hasLetters = false; foreach (char c in w) if (char.IsLetter(c)) hasLetters = true;
+        string tag = SpellTag(lang);
+        if (!hasLetters || tag == null || !f.IsSupported(tag)) return true;
+        object e; return f.CreateSpellChecker(tag).Check(w).Next(out e) != 0;
+    }
+
+    static void AutoCheck(List<Rec> b)
+    {
+        Thread.Sleep(40);
+        try
+        {
+            int n = b.Count - 1; // без пробілу в кінці
+            if (n < 3) return;
+            int cur = CurLang(); if (!Cycle.Contains(cur)) return;
+            ISpellCheckerFactory f = (ISpellCheckerFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")));
+            string src = BufToText(b, n, cur);
+            foreach (char c in src) if (char.IsDigit(c)) return;
+            bool hl;
+            if (WordOk(f, src, cur, out hl)) return;
+            foreach (int lang in Cycle)
+            {
+                if (lang == cur) continue;
+                string t = BufToText(b, n, lang);
+                if (WordOk(f, t, lang, out hl) && hl)
+                {
+                    lock (BufLock) { if (Buf.Count != b.Count) return; } // користувач уже друкує далі
+                    ConvertTypedTo(b, lang); return;
+                }
+            }
+        }
+        catch { }
+    }
+
+    static void ConvertTyped(List<Rec> b, int cur) { ConvertTypedTo(b, NextLang(cur)); }
+
+    static void ConvertTypedTo(List<Rec> b, int target)
+    {
+        List<INPUT> l = new List<INPUT>();
+        for (int i = 0; i < b.Count; i++) { l.Add(KeyIn(0x08, 0, false, false, false)); l.Add(KeyIn(0x08, 0, true, false, false)); }
+        Send(l);
+        SwitchTo(target);
+        WaitLang(target);
+        Thread.Sleep(30);
+        l = new List<INPUT>();
+        foreach (Rec r in b)
+        {
+            if (r.shift) l.Add(KeyIn(0, 0x2A, false, true, false));
+            l.Add(KeyIn(0, r.scan, false, true, false));
+            l.Add(KeyIn(0, r.scan, true, true, false));
+            if (r.shift) l.Add(KeyIn(0, 0x2A, true, true, false));
+        }
+        Send(l);
+    }
+
+    static void ConvertSelection(int cur)
+    {
+        string old = null;
+        try { if (Clipboard.ContainsText()) old = Clipboard.GetText(); } catch { }
+        const string mark = "\u0001keyla-plus-mark";
+        try { Clipboard.SetText(mark); } catch { return; }
+        Combo(0x11, 0x43); // Ctrl+C
+        string got = null;
+        for (int i = 0; i < 25; i++)
+        {
+            Thread.Sleep(20);
+            try { if (Clipboard.ContainsText()) { string t = Clipboard.GetText(); if (t != mark) { got = t; break; } } } catch { }
+        }
+        if (string.IsNullOrEmpty(got)) { Restore(old); return; }
+        int src = DetectLang(got, cur);
+        int target = NextLang(src);
+        string res = ConvertText(got, src, target);
+        try { Clipboard.SetText(res); } catch { Restore(old); return; }
+        Combo(0x11, 0x56); // Ctrl+V
+        Thread.Sleep(200);
+        Restore(old);
+        SwitchTo(target);
+    }
+    static void Restore(string old)
+    {
+        try { if (old != null) Clipboard.SetText(old); else Clipboard.Clear(); } catch { }
+    }
+
+    static int DetectLang(string text, int cur)
+    {
+        int best = cur, bestScore = -1;
+        List<int> order = new List<int>(Cycle);
+        if (order.Contains(cur)) { order.Remove(cur); order.Insert(0, cur); }
+        foreach (int lang in order)
+        {
+            IntPtr h = FindHkl(lang); if (h == IntPtr.Zero) continue;
+            int score = 0;
+            foreach (char c in text) if (char.IsLetter(c) && VkKeyScanEx(c, h) != -1) score++;
+            if (score > bestScore) { bestScore = score; best = lang; }
+        }
+        return best;
+    }
+
+    static string ConvertText(string text, int src, int dst)
+    {
+        IntPtr hs = FindHkl(src), hd = FindHkl(dst);
+        if (hs == IntPtr.Zero || hd == IntPtr.Zero) return text;
+        StringBuilder sb = new StringBuilder();
+        foreach (char c in text)
+        {
+            short r = VkKeyScanEx(c, hs);
+            if (r == -1) { sb.Append(c); continue; }
+            uint vk = (uint)(r & 0xFF); int st = (r >> 8) & 0xFF;
+            if (st != 0 && st != 1) { sb.Append(c); continue; }
+            byte[] ks = new byte[256]; if (st == 1) ks[0x10] = 0x80;
+            StringBuilder o = new StringBuilder(8);
+            int rc = ToUnicodeEx(vk, MapVirtualKeyEx(vk, 0, hd), ks, o, 8, 4, hd);
+            if (rc == 1) sb.Append(o[0]); else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    // ---------- Іконка в треї ----------
+    static NotifyIcon tray; static Icon curIcon; static int shownLang = -1;
+    static Icon MakeIcon(string text, Color bg)
+    {
+        using (Bitmap b = new Bitmap(16, 16))
+        using (Graphics g = Graphics.FromImage(b))
+        {
+            g.Clear(bg); g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+            using (Font f = new Font("Segoe UI", 7.5f, FontStyle.Bold))
+            {
+                StringFormat sf = new StringFormat(); sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(text, f, Brushes.White, new RectangleF(0, 0, 16, 16), sf);
+            }
+            IntPtr h = b.GetHicon(); Icon ic = (Icon)Icon.FromHandle(h).Clone(); DestroyIcon(h); return ic;
+        }
+    }
+    static void UpdateTray()
+    {
+        int l = CurLang();
+        if (l == shownLang) return;
+        shownLang = l;
+        string t; Color c;
+        switch (l)
+        {
+            case 0x409: t = "EN"; c = Color.FromArgb(40, 90, 170); break;
+            case 0x419: t = "RU"; c = Color.FromArgb(170, 50, 50); break;
+            case 0x422: t = "UA"; c = Color.FromArgb(200, 150, 0); break;
+            default: t = l.ToString("X3"); c = Color.Gray; break;
+        }
+        Icon old = curIcon; curIcon = MakeIcon(t, c); tray.Icon = curIcon; if (old != null) old.Dispose();
+        tray.Text = "KeylaPlus: " + t;
+    }
+
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    static bool AutoStart()
+    {
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("KeylaPlus") != null;
+    }
+    static void SetAutoStart(bool on)
+    {
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+        { if (on) k.SetValue("KeylaPlus", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("KeylaPlus", false); }
+    }
+
+    [STAThread]
+    static void Main()
+    {
+        bool created;
+        Mutex mx = new Mutex(true, "KeylaPlus_single_instance", out created);
+        if (!created) return;
+        Application.EnableVisualStyles();
+        LoadCfg();
+
+        if ((GetKeyState(0x14) & 1) != 0 && CapsLang != 0) Tap(0x14); // вимкнути вже ввімкнений Caps
+
+        IntPtr mod = GetModuleHandle(Process.GetCurrentProcess().MainModule.ModuleName);
+        hKb = SetWindowsHookEx(13, kbProc, mod, 0);
+        hMs = SetWindowsHookEx(14, msProc, mod, 0);
+
+        tray = new NotifyIcon(); tray.Visible = true;
+        ContextMenuStrip menu = new ContextMenuStrip();
+        ToolStripMenuItem auto = new ToolStripMenuItem("Автозапуск"); auto.Checked = AutoStart();
+        auto.Click += delegate { SetAutoStart(!auto.Checked); auto.Checked = AutoStart(); };
+        menu.Items.Add(auto);
+        menu.Items.Add("Налаштування...", null, delegate { ShowSettings(); });
+        menu.Items.Add("Відкрити ini", null, delegate { Process.Start("notepad.exe", "\"" + IniPath + "\""); });
+        menu.Items.Add("Перезапустити", null, delegate { Process.Start(Application.ExecutablePath); tray.Visible = false; Environment.Exit(0); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Вихід", null, delegate { tray.Visible = false; Application.Exit(); });
+        tray.ContextMenuStrip = menu;
+
+        System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer(); tm.Interval = 150;
+        tm.Tick += delegate { UpdateTray(); }; tm.Start();
+        UpdateTray();
+
+        Application.Run();
+        UnhookWindowsHookEx(hKb); UnhookWindowsHookEx(hMs);
+        GC.KeepAlive(mx);
+    }
+}
