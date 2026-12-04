@@ -121,6 +121,8 @@ static class P
         CheckBox ca = new CheckBox(); ca.Text = "Автоматично виправляти слово при пробілі"; ca.Checked = Auto; ca.SetBounds(12, 148, 310, 22); f.Controls.Add(ca);
         new ToolTip().SetToolTip(ca, "Якщо слово хибне в поточній мові, а в іншій розкладці стає правильним (словники Windows), воно перенабирається саме");
         f.ClientSize = new Size(330, 232);
+        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 190, 90, 28); f.Controls.Add(ex);
+        ex.Click += delegate { ShowExceptions(); };
         Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 190, 76, 28); f.Controls.Add(ok);
         Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 190, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no; f.AcceptButton = ok;
@@ -189,7 +191,7 @@ static class P
     class Rec { public ushort scan; public bool shift; }
     static List<Rec> Buf = new List<Rec>();
     static readonly object BufLock = new object();
-    static void BufClear() { lock (BufLock) Buf.Clear(); }
+    static void BufClear() { lastAuto = null; lock (BufLock) Buf.Clear(); }
 
     // ---------- Хуки ----------
     static IntPtr hKb, hMs;
@@ -281,6 +283,7 @@ static class P
         if (Held(IsCtrl) || Held(IsAlt) || Held(IsWin)) { BufClear(); return false; }
 
         bool shift = Held(IsShift);
+        lastAuto = null;
         lock (BufLock)
         {
             if (vk == 0x08) { if (Buf.Count > 0) Buf.RemoveAt(Buf.Count - 1); }
@@ -316,7 +319,12 @@ static class P
             if (Cycle.Count < 2) return;
             List<Rec> b; lock (BufLock) b = new List<Rec>(Buf);
             int cur = CurLang();
-            if (b.Count > 0) ConvertTyped(b, cur); else ConvertSelection(cur);
+            AutoFix la = lastAuto;
+            if (b.Count > 0 && la != null)
+            {   // Pause відразу після автовиправлення: скасувати і запам'ятати слово як виняток
+                lastAuto = null; AddException(la.word); ConvertTypedTo(b, la.srcLang);
+            }
+            else if (b.Count > 0) ConvertTyped(b, cur); else ConvertSelection(cur);
         }
         catch { }
     }
@@ -345,6 +353,45 @@ static class P
     interface IEnumSpellingError { [PreserveSig] int Next([MarshalAs(UnmanagedType.Interface)] out object e); }
 
     static bool Auto;
+
+    // Винятки: слова, які автовиправлення не чіпає (Exceptions.txt, по слову в рядку)
+    static string ExcPath = Path.Combine(Dir, "Exceptions.txt");
+    static HashSet<string> Exceptions = new HashSet<string>();
+    static void LoadExceptions()
+    {
+        if (!File.Exists(ExcPath)) File.WriteAllText(ExcPath, "еще\r\n", Encoding.UTF8);
+        HashSet<string> h = new HashSet<string>();
+        foreach (string line in File.ReadAllLines(ExcPath, Encoding.UTF8))
+        { string w = TrimWord(line).ToLowerInvariant(); if (w.Length > 0) h.Add(w); }
+        Exceptions = h;
+    }
+    static void AddException(string w)
+    {
+        w = TrimWord(w).ToLowerInvariant();
+        if (w.Length == 0 || Exceptions.Contains(w)) return;
+        File.AppendAllText(ExcPath, w + "\r\n", Encoding.UTF8);
+        LoadExceptions();
+    }
+    static string TrimWord(string w)
+    { return w.Trim(' ', '\t', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '-', '/', '\\', '[', ']', '{', '}', '<', '>', '`', '~'); }
+
+    class AutoFix { public int srcLang; public string word; }
+    static AutoFix lastAuto; // останнє автовиправлення, ще не "підтверджене" подальшим набором
+
+    static void ShowExceptions()
+    {
+        Form f = new Form(); f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
+        f.ClientSize = new Size(300, 340); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
+        Label lb = new Label(); lb.Text = "Слова, які не чіпати (по одному в рядку):"; lb.SetBounds(10, 8, 280, 18); f.Controls.Add(lb);
+        TextBox tb = new TextBox(); tb.Multiline = true; tb.ScrollBars = ScrollBars.Vertical; tb.AcceptsReturn = true; tb.SetBounds(10, 30, 280, 258);
+        tb.Text = File.ReadAllText(ExcPath, Encoding.UTF8); tb.Select(0, 0); f.Controls.Add(tb);
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(130, 300, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(212, 300, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        f.CancelButton = no;
+        ok.Click += delegate { File.WriteAllText(ExcPath, tb.Text, Encoding.UTF8); LoadExceptions(); f.DialogResult = DialogResult.OK; };
+        f.TopMost = true; f.ShowDialog(); f.Dispose();
+    }
+
     static string SpellTag(int lang) { return lang == 0x409 ? "en-US" : lang == 0x419 ? "ru-RU" : lang == 0x422 ? "uk-UA" : null; }
 
     static string BufToText(List<Rec> b, int count, int lang)
@@ -381,6 +428,7 @@ static class P
             ISpellCheckerFactory f = (ISpellCheckerFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")));
             string src = BufToText(b, n, cur);
             foreach (char c in src) if (char.IsDigit(c)) return;
+            if (Exceptions.Contains(TrimWord(src).ToLowerInvariant())) return;
             bool hl;
             if (WordOk(f, src, cur, out hl)) return;
             foreach (int lang in Cycle)
@@ -390,6 +438,7 @@ static class P
                 if (WordOk(f, t, lang, out hl) && hl)
                 {
                     lock (BufLock) { if (Buf.Count != b.Count) return; } // користувач уже друкує далі
+                    lastAuto = new AutoFix { srcLang = cur, word = src };
                     ConvertTypedTo(b, lang); return;
                 }
             }
@@ -531,7 +580,7 @@ static class P
         Mutex mx = new Mutex(true, "KeylaPlus_single_instance", out created);
         if (!created) return;
         Application.EnableVisualStyles();
-        LoadCfg();
+        LoadCfg(); LoadExceptions();
 
         if ((GetKeyState(0x14) & 1) != 0 && CapsLang != 0) Tap(0x14); // вимкнути вже ввімкнений Caps
 
