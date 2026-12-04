@@ -70,6 +70,7 @@ static class P
         for (int i = 0; i < 3; i++) sb.Append(LangCodes[i] + "=" + LangKey[i] + "\r\n");
         sb.Append("; Клавіша виправлення: останнє слово, а якщо його немає - виділений текст.\r\nConvert=" + ConvertName + "\r\n");
         sb.Append("; Автовиправлення слів при пробілі (1 - так, 0 - ні).\r\nAuto=" + (Auto ? 1 : 0) + "\r\n");
+        sb.Append("; Виправляти опечатки на найближче слово зі словника (1 - так, 0 - ні).\r\nTypo=" + (TypoFix ? 1 : 0) + "\r\n");
         sb.Append("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs=" + TapMs + "\r\n");
         File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
     }
@@ -89,6 +90,7 @@ static class P
         for (int i = 0; i < 3; i++) if (d.TryGetValue(LangCodes[i], out v)) LangKey[i] = v;
         if (d.TryGetValue("TapMs", out v)) int.TryParse(v, out TapMs);
         if (d.TryGetValue("Auto", out v)) Auto = (v == "1");
+        if (d.TryGetValue("Typo", out v)) TypoFix = (v == "1");
         if (d.TryGetValue("Convert", out v) && v.Length > 0)
         { try { ConvertVk = (uint)(int)Enum.Parse(typeof(Keys), v, true); ConvertName = v; } catch { } }
         TapMap.Clear(); CapsLang = 0; Cycle.Clear();
@@ -120,11 +122,13 @@ static class P
         cc.SelectedItem = ConvertName; if (cc.SelectedIndex < 0) cc.SelectedIndex = 0; f.Controls.Add(cc);
         CheckBox ca = new CheckBox(); ca.Text = "Автоматично виправляти слово при пробілі"; ca.Checked = Auto; ca.SetBounds(12, 148, 310, 22); f.Controls.Add(ca);
         new ToolTip().SetToolTip(ca, "Якщо слово хибне в поточній мові, а в іншій розкладці стає правильним (словники Windows), воно перенабирається саме");
-        f.ClientSize = new Size(330, 232);
-        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 190, 90, 28); f.Controls.Add(ex);
+        CheckBox ct = new CheckBox(); ct.Text = "Виправляти опечатки (найближче слово)"; ct.Checked = TypoFix; ct.SetBounds(12, 174, 310, 22); f.Controls.Add(ct);
+        new ToolTip().SetToolTip(ct, "Слово з опечаткою при пробілі замінюється на найближче зі словника Windows. Слова з великої літери, коротші за 4 літери і винятки не чіпає. Pause відразу після заміни - скасувати й запам'ятати слово.");
+        f.ClientSize = new Size(330, 262);
+        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 220, 90, 28); f.Controls.Add(ex);
         ex.Click += delegate { ShowExceptions(); };
-        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 190, 76, 28); f.Controls.Add(ok);
-        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 190, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 220, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 220, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no; f.AcceptButton = ok;
         ok.Click += delegate
         {
@@ -136,7 +140,7 @@ static class P
                 used.Add(s);
             }
             for (int i = 0; i < 3; i++) LangKey[i] = (string)cb[i].SelectedItem;
-            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked;
+            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked; TypoFix = ct.Checked;
             SaveCfg(); LoadCfg(); f.DialogResult = DialogResult.OK;
         };
         f.TopMost = true; f.ShowDialog(); f.Dispose();
@@ -293,7 +297,7 @@ static class P
                 {
                     bool first = Buf[Buf.Count - 1].scan != 0x39;
                     Buf.Add(new Rec { scan = 0x39, shift = false });
-                    if (Auto && first)
+                    if ((Auto || TypoFix) && first)
                     {
                         List<Rec> snap = new List<Rec>(Buf);
                         Thread t = new Thread(delegate() { AutoCheck(snap); }); t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
@@ -320,7 +324,14 @@ static class P
             List<Rec> b; lock (BufLock) b = new List<Rec>(Buf);
             int cur = CurLang();
             AutoFix la = lastAuto;
-            if (b.Count > 0 && la != null)
+            if (b.Count > 0 && la != null && la.orig != null)
+            {   // Pause відразу після виправлення опечатки: повернути як було і запам'ятати слово
+                lastAuto = null; AddException(la.word, la.srcLang);
+                List<INPUT> l = new List<INPUT>();
+                for (int i = 0; i < la.newLen; i++) { l.Add(KeyIn(0x08, 0, false, false, false)); l.Add(KeyIn(0x08, 0, true, false, false)); }
+                Send(l); TypeRecs(la.orig);
+            }
+            else if (b.Count > 0 && la != null)
             {   // Pause відразу після автовиправлення: скасувати і запам'ятати слово як виняток
                 lastAuto = null; AddException(la.word, la.srcLang); ConvertTypedTo(b, la.srcLang);
             }
@@ -348,11 +359,58 @@ static class P
     {
         string get_LanguageTag();
         [return: MarshalAs(UnmanagedType.Interface)] IEnumSpellingError Check([MarshalAs(UnmanagedType.LPWStr)] string text);
+        [return: MarshalAs(UnmanagedType.Interface)] System.Runtime.InteropServices.ComTypes.IEnumString Suggest([MarshalAs(UnmanagedType.LPWStr)] string word);
     }
     [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IEnumSpellingError { [PreserveSig] int Next([MarshalAs(UnmanagedType.Interface)] out object e); }
 
-    static bool Auto;
+    static bool Auto, TypoFix;
+
+    // Відстань редагування (вставка/видалення/заміна/перестановка сусідніх)
+    static int Dist(string a, string b)
+    {
+        int[,] d = new int[a.Length + 1, b.Length + 1];
+        for (int i = 0; i <= a.Length; i++) d[i, 0] = i;
+        for (int j = 0; j <= b.Length; j++) d[0, j] = j;
+        for (int i = 1; i <= a.Length; i++)
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int c = a[i - 1] == b[j - 1] ? 0 : 1;
+                d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + c);
+                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i, j] = Math.Min(d[i, j], d[i - 2, j - 2] + 1);
+            }
+        return d[a.Length, b.Length];
+    }
+
+    static INPUT UniIn(char c, bool up)
+    {
+        INPUT i = new INPUT(); i.type = 1; i.u.ki.scan = c; i.u.ki.flags = (uint)(4 | (up ? 2 : 0)); return i;
+    }
+
+    // Виправлення опечатки: найближче слово зі словника Windows
+    static void TypoCheck(ISpellCheckerFactory f, List<Rec> b, int cur, string src)
+    {
+        foreach (char c in src) if (!char.IsLetter(c)) return;
+        if (src.Length < 4 || char.IsUpper(src[0])) return;
+        string tag = SpellTag(cur); if (tag == null || !f.IsSupported(tag)) return;
+        System.Runtime.InteropServices.ComTypes.IEnumString e = f.CreateSpellChecker(tag).Suggest(src);
+        string[] a = new string[1]; string best = null; int bd = 99; int lim = src.Length >= 7 ? 2 : 1;
+        for (int i = 0; i < 8 && e.Next(1, a, IntPtr.Zero) == 0; i++)
+        {
+            string s = a[0];
+            if (s.IndexOf(' ') >= 0 || s.IndexOf('-') >= 0) continue;
+            int d = Dist(src.ToLowerInvariant(), s.ToLowerInvariant());
+            if (d < bd) { bd = d; best = s; }
+        }
+        if (best == null || bd > lim) { Log("  typo: no close suggestion"); return; }
+        lock (BufLock) { if (Buf.Count != b.Count) return; }
+        Log("  TYPO -> [" + best + "]");
+        lastAuto = new AutoFix { srcLang = cur, word = src, orig = new List<Rec>(b), newLen = best.Length + 1 };
+        List<INPUT> l = new List<INPUT>();
+        for (int i = 0; i < b.Count; i++) { l.Add(KeyIn(0x08, 0, false, false, false)); l.Add(KeyIn(0x08, 0, true, false, false)); }
+        foreach (char c in best + " ") { l.Add(UniIn(c, false)); l.Add(UniIn(c, true)); }
+        Send(l);
+    }
 
     // Винятки: слова, які автовиправлення не чіпає (Exceptions.txt, по слову в рядку)
     static string ExcPath = Path.Combine(Dir, "Exceptions.txt");
@@ -408,7 +466,7 @@ static class P
     static string TrimWord(string w)
     { return w.Trim(' ', '\t', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '-', '/', '\\', '[', ']', '{', '}', '<', '>', '`', '~'); }
 
-    class AutoFix { public int srcLang; public string word; }
+    class AutoFix { public int srcLang; public string word; public List<Rec> orig; public int newLen; }
     static AutoFix lastAuto; // останнє автовиправлення, ще не "підтверджене" подальшим набором
 
     static void ShowExceptions()
@@ -463,31 +521,41 @@ static class P
         object e; return f.CreateSpellChecker(tag).Check(w).Next(out e) != 0;
     }
 
+    // Журнал рішень автовиправлення: створіть порожній файл KeylaPlus.debug поруч з exe (пише KeylaPlus.log)
+    static void Log(string s)
+    {
+        try { if (File.Exists(Path.Combine(Dir, "KeylaPlus.debug"))) File.AppendAllText(Path.Combine(Dir, "KeylaPlus.log"), DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8); } catch { }
+    }
+
     static void AutoCheck(List<Rec> b)
     {
         Thread.Sleep(40);
         try
         {
             int n = b.Count - 1; // без пробілу в кінці
+            int cur = CurLang();
+            Log("word len=" + n + " lang=" + cur.ToString("X3") + " text=[" + BufToText(b, n, cur) + "]");
             if (n < 3) return;
-            int cur = CurLang(); if (!Cycle.Contains(cur)) return;
+            if (!Cycle.Contains(cur)) { Log("  skip: language not in cycle"); return; }
             ISpellCheckerFactory f = (ISpellCheckerFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")));
             string src = BufToText(b, n, cur);
             foreach (char c in src) if (char.IsDigit(c)) return;
-            if (IsException(src, cur)) return;
+            if (IsException(src, cur)) { Log("  skip: exception"); return; }
             bool hl;
-            if (WordOk(f, src, cur, out hl)) return;
+            if (WordOk(f, src, cur, out hl)) { Log("  skip: word ok in current language"); return; }
             foreach (int lang in Cycle)
             {
-                if (lang == cur) continue;
+                if (lang == cur || !Auto) continue;
                 string t = BufToText(b, n, lang);
                 if (WordOk(f, t, lang, out hl) && hl)
                 {
                     lock (BufLock) { if (Buf.Count != b.Count) return; } // користувач уже друкує далі
+                    Log("  FIX -> " + lang.ToString("X3") + " [" + t + "]");
                     lastAuto = new AutoFix { srcLang = cur, word = src };
                     ConvertTypedTo(b, lang); return;
                 }
             }
+            if (TypoFix) TypoCheck(f, b, cur, src);
         }
         catch { }
     }
@@ -502,7 +570,12 @@ static class P
         SwitchTo(target);
         WaitLang(target);
         Thread.Sleep(30);
-        l = new List<INPUT>();
+        TypeRecs(b);
+    }
+
+    static void TypeRecs(List<Rec> b)
+    {
+        List<INPUT> l = new List<INPUT>();
         foreach (Rec r in b)
         {
             if (r.shift) l.Add(KeyIn(0, 0x2A, false, true, false));
