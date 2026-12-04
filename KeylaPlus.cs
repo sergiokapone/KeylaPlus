@@ -322,7 +322,7 @@ static class P
             AutoFix la = lastAuto;
             if (b.Count > 0 && la != null)
             {   // Pause відразу після автовиправлення: скасувати і запам'ятати слово як виняток
-                lastAuto = null; AddException(la.word); ConvertTypedTo(b, la.srcLang);
+                lastAuto = null; AddException(la.word, la.srcLang); ConvertTypedTo(b, la.srcLang);
             }
             else if (b.Count > 0) ConvertTyped(b, cur); else ConvertSelection(cur);
         }
@@ -356,21 +356,54 @@ static class P
 
     // Винятки: слова, які автовиправлення не чіпає (Exceptions.txt, по слову в рядку)
     static string ExcPath = Path.Combine(Dir, "Exceptions.txt");
-    static HashSet<string> Exceptions = new HashSet<string>();
+    // Формат: секції [ALL] [EN] [RU] [UA], під ними слова; слова до першої секції = ALL.
+    static readonly string[] ExcNames = { "ALL", "EN", "RU", "UA" };
+    static readonly int[] ExcIds = { 0, 0x409, 0x419, 0x422 };
+    static Dictionary<int, HashSet<string>> Exc = new Dictionary<int, HashSet<string>>();
+    static bool IsException(string w, int lang)
+    {
+        w = TrimWord(w).ToLowerInvariant(); HashSet<string> h;
+        return (Exc.TryGetValue(0, out h) && h.Contains(w)) || (Exc.TryGetValue(lang, out h) && h.Contains(w));
+    }
+    static Dictionary<int, HashSet<string>> ParseExc(string[] lines)
+    {
+        Dictionary<int, HashSet<string>> d = new Dictionary<int, HashSet<string>>();
+        foreach (int id in ExcIds) d[id] = new HashSet<string>();
+        int cur = 0;
+        foreach (string line in lines)
+        {
+            string s = line.Trim();
+            if (s.Length > 2 && s[0] == '[' && s[s.Length - 1] == ']')
+            {
+                int i = Array.IndexOf(ExcNames, s.Substring(1, s.Length - 2).ToUpperInvariant());
+                if (i >= 0) cur = ExcIds[i];
+                continue;
+            }
+            string w = TrimWord(s).ToLowerInvariant(); if (w.Length > 0) d[cur].Add(w);
+        }
+        return d;
+    }
+    static void SaveExc()
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i++)
+        {
+            sb.Append("[" + ExcNames[i] + "]\r\n");
+            List<string> l = new List<string>(Exc[ExcIds[i]]); l.Sort();
+            foreach (string w in l) sb.Append(w + "\r\n");
+        }
+        File.WriteAllText(ExcPath, sb.ToString(), Encoding.UTF8);
+    }
     static void LoadExceptions()
     {
-        if (!File.Exists(ExcPath)) File.WriteAllText(ExcPath, "еще\r\n", Encoding.UTF8);
-        HashSet<string> h = new HashSet<string>();
-        foreach (string line in File.ReadAllLines(ExcPath, Encoding.UTF8))
-        { string w = TrimWord(line).ToLowerInvariant(); if (w.Length > 0) h.Add(w); }
-        Exceptions = h;
+        if (!File.Exists(ExcPath)) File.WriteAllText(ExcPath, "[RU]\r\nеще\r\n", Encoding.UTF8);
+        Exc = ParseExc(File.ReadAllLines(ExcPath, Encoding.UTF8));
     }
-    static void AddException(string w)
+    static void AddException(string w, int lang)
     {
         w = TrimWord(w).ToLowerInvariant();
-        if (w.Length == 0 || Exceptions.Contains(w)) return;
-        File.AppendAllText(ExcPath, w + "\r\n", Encoding.UTF8);
-        LoadExceptions();
+        if (w.Length == 0 || !Exc.ContainsKey(lang)) return;
+        Exc[lang].Add(w); SaveExc();
     }
     static string TrimWord(string w)
     { return w.Trim(' ', '\t', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '-', '/', '\\', '[', ']', '{', '}', '<', '>', '`', '~'); }
@@ -381,14 +414,27 @@ static class P
     static void ShowExceptions()
     {
         Form f = new Form(); f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
-        f.ClientSize = new Size(300, 340); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
-        Label lb = new Label(); lb.Text = "Слова, які не чіпати (по одному в рядку):"; lb.SetBounds(10, 8, 280, 18); f.Controls.Add(lb);
-        TextBox tb = new TextBox(); tb.Multiline = true; tb.ScrollBars = ScrollBars.Vertical; tb.AcceptsReturn = true; tb.SetBounds(10, 30, 280, 258);
-        tb.Text = File.ReadAllText(ExcPath, Encoding.UTF8); tb.Select(0, 0); f.Controls.Add(tb);
-        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(130, 300, 76, 28); f.Controls.Add(ok);
-        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(212, 300, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        f.ClientSize = new Size(300, 360); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
+        Label lb = new Label(); lb.Text = "Слова, які не чіпати (по одному в рядку).\r\nМова - у якій розкладці слово набране."; lb.SetBounds(10, 8, 280, 34); f.Controls.Add(lb);
+        TabControl tc = new TabControl(); tc.SetBounds(10, 46, 280, 262); f.Controls.Add(tc);
+        string[] titles = { "Усі мови", "EN", "RU", "UA" };
+        TextBox[] tbs = new TextBox[4];
+        for (int i = 0; i < 4; i++)
+        {
+            TabPage tp = new TabPage(titles[i]); tc.TabPages.Add(tp);
+            TextBox tb = new TextBox(); tb.Multiline = true; tb.ScrollBars = ScrollBars.Vertical; tb.AcceptsReturn = true; tb.Dock = DockStyle.Fill;
+            List<string> l = new List<string>(Exc[ExcIds[i]]); l.Sort();
+            tb.Text = string.Join("\r\n", l.ToArray()); tb.Select(0, 0); tp.Controls.Add(tb); tbs[i] = tb;
+        }
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(130, 320, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(212, 320, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no;
-        ok.Click += delegate { File.WriteAllText(ExcPath, tb.Text, Encoding.UTF8); LoadExceptions(); f.DialogResult = DialogResult.OK; };
+        ok.Click += delegate
+        {
+            string[] all = new string[0]; List<string> lines = new List<string>();
+            for (int i = 0; i < 4; i++) { lines.Add("[" + ExcNames[i] + "]"); lines.AddRange(tbs[i].Text.Split('\n')); }
+            Exc = ParseExc(lines.ToArray()); SaveExc(); f.DialogResult = DialogResult.OK;
+        };
         f.TopMost = true; f.ShowDialog(); f.Dispose();
     }
 
@@ -428,7 +474,7 @@ static class P
             ISpellCheckerFactory f = (ISpellCheckerFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")));
             string src = BufToText(b, n, cur);
             foreach (char c in src) if (char.IsDigit(c)) return;
-            if (Exceptions.Contains(TrimWord(src).ToLowerInvariant())) return;
+            if (IsException(src, cur)) return;
             bool hl;
             if (WordOk(f, src, cur, out hl)) return;
             foreach (int lang in Cycle)
