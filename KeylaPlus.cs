@@ -9,6 +9,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -71,6 +72,10 @@ static class P
         sb.Append("; Клавіша виправлення: останнє слово, а якщо його немає - виділений текст.\r\nConvert=" + ConvertName + "\r\n");
         sb.Append("; Автовиправлення слів при пробілі (1 - так, 0 - ні).\r\nAuto=" + (Auto ? 1 : 0) + "\r\n");
         sb.Append("; Виправляти опечатки на найближче слово зі словника (1 - так, 0 - ні).\r\nTypo=" + (TypoFix ? 1 : 0) + "\r\n");
+        sb.Append("; Головна мова (EN/RU/UA): у ній не виправляються опечатки, Pause повертає в неї.\r\nMain=" + MainName() + "\r\n");
+        sb.Append("; Опції головної мови (1 - так, 0 - ні): MainPause - Pause повертає в головну; MainNoTypo - без опечаткових виправлень у ній; SkipSecure - без автовиправлення в полях пароля і програмах зі списку нижче.\r\nMainPause=" + (MainPause ? 1 : 0) + "\r\nMainNoTypo=" + (MainNoTypo ? 1 : 0) + "\r\nSkipSecure=" + (SkipSecure ? 1 : 0) + "\r\n");
+        sb.Append("; Програми (імена процесів), де автовиправлення вимкнене; ручний Pause працює.\r\nNoAutoApps=" + string.Join(",", NoAutoApps) + "\r\n");
+        sb.Append("; Значок мови в треї: 1 - прапорці, 0 - літери EN/RU/UA.\r\nTrayFlags=" + (TrayFlags ? 1 : 0) + "\r\n");
         sb.Append("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs=" + TapMs + "\r\n");
         File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
     }
@@ -91,6 +96,12 @@ static class P
         if (d.TryGetValue("TapMs", out v)) int.TryParse(v, out TapMs);
         if (d.TryGetValue("Auto", out v)) Auto = (v == "1");
         if (d.TryGetValue("Typo", out v)) TypoFix = (v == "1");
+        if (d.TryGetValue("TrayFlags", out v)) TrayFlags = (v == "1");
+        if (d.TryGetValue("Main", out v)) { int mi = Array.IndexOf(LangCodes, v.ToUpperInvariant()); if (mi >= 0) MainLang = LangIds[mi]; }
+        if (d.TryGetValue("MainPause", out v)) MainPause = (v == "1");
+        if (d.TryGetValue("MainNoTypo", out v)) MainNoTypo = (v == "1");
+        if (d.TryGetValue("SkipSecure", out v)) SkipSecure = (v == "1");
+        if (d.TryGetValue("NoAutoApps", out v)) { List<string> na = new List<string>(); foreach (string x in v.Split(',')) if (x.Trim().Length > 0) na.Add(x.Trim().ToLowerInvariant()); NoAutoApps = na.ToArray(); }
         if (d.TryGetValue("Convert", out v) && v.Length > 0)
         { try { ConvertVk = (uint)(int)Enum.Parse(typeof(Keys), v, true); ConvertName = v; } catch { } }
         TapMap.Clear(); CapsLang = 0; Cycle.Clear();
@@ -104,7 +115,7 @@ static class P
 
     static void ShowSettings()
     {
-        Form f = new Form(); f.Text = "Налаштування KeylaPlus"; f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        Form f = new Form(); f.Icon = AppIcon(); f.Text = "Налаштування KeylaPlus"; f.FormBorderStyle = FormBorderStyle.FixedDialog;
         f.StartPosition = FormStartPosition.CenterScreen; f.MaximizeBox = false; f.MinimizeBox = false; f.ClientSize = new Size(330, 200);
         string[] full = { "EN - англійська (США)", "RU - російська", "UA - українська" };
         ComboBox[] cb = new ComboBox[3];
@@ -120,15 +131,23 @@ static class P
         new ToolTip().SetToolTip(cc, "Останнє набране слово, а якщо його немає - виділений текст");
         cc.Items.AddRange(new object[] { "Pause", "Scroll", "F9", "F10", "F11", "F12" });
         cc.SelectedItem = ConvertName; if (cc.SelectedIndex < 0) cc.SelectedIndex = 0; f.Controls.Add(cc);
-        CheckBox ca = new CheckBox(); ca.Text = "Автоматично виправляти слово при пробілі"; ca.Checked = Auto; ca.SetBounds(12, 148, 310, 22); f.Controls.Add(ca);
+        CheckBox ca = new CheckBox(); ca.Text = "Автоматично виправляти слово при пробілі"; ca.Checked = Auto; ca.SetBounds(12, 180, 310, 22); f.Controls.Add(ca);
         new ToolTip().SetToolTip(ca, "Якщо слово хибне в поточній мові, а в іншій розкладці стає правильним (словники Windows), воно перенабирається саме");
-        CheckBox ct = new CheckBox(); ct.Text = "Виправляти опечатки (найближче слово)"; ct.Checked = TypoFix; ct.SetBounds(12, 174, 310, 22); f.Controls.Add(ct);
+        CheckBox ct = new CheckBox(); ct.Text = "Виправляти опечатки (найближче слово)"; ct.Checked = TypoFix; ct.SetBounds(12, 204, 310, 22); f.Controls.Add(ct);
         new ToolTip().SetToolTip(ct, "Слово з опечаткою при пробілі замінюється на найближче зі словника Windows. Слова з великої літери, коротші за 4 літери і винятки не чіпає. Pause відразу після заміни - скасувати й запам'ятати слово.");
-        f.ClientSize = new Size(330, 262);
-        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 220, 90, 28); f.Controls.Add(ex);
+        Label lm = new Label(); lm.Text = "Головна мова"; lm.SetBounds(12, 18 + 4 * 32, 160, 20); f.Controls.Add(lm);
+        ComboBox cm = new ComboBox(); cm.DropDownStyle = ComboBoxStyle.DropDownList; cm.SetBounds(178, 14 + 4 * 32, 140, 24);
+        cm.Items.AddRange(LangCodes); cm.SelectedItem = MainName(); if (cm.SelectedIndex < 0) cm.SelectedIndex = 0; f.Controls.Add(cm);
+        CheckBox c1 = new CheckBox(); c1.Text = "Pause повертає в головну мову"; c1.Checked = MainPause; c1.SetBounds(12, 228, 310, 22); f.Controls.Add(c1);
+        CheckBox c2 = new CheckBox(); c2.Text = "Не виправляти опечатки в головній мові"; c2.Checked = MainNoTypo; c2.SetBounds(12, 252, 310, 22); f.Controls.Add(c2);
+        CheckBox c3 = new CheckBox(); c3.Text = "Не автовиправляти в полях пароля і терміналах"; c3.Checked = SkipSecure; c3.SetBounds(12, 276, 310, 22); f.Controls.Add(c3);
+        CheckBox c4 = new CheckBox(); c4.Text = "Значок мови в треї - прапорці (інакше літери)"; c4.Checked = TrayFlags; c4.SetBounds(12, 300, 310, 22); f.Controls.Add(c4);
+        new ToolTip().SetToolTip(c3, "Поля пароля і програми зі списку NoAutoApps в KeylaPlus.ini (термінали, редактори коду). Ручний Pause працює скрізь.");
+        f.ClientSize = new Size(330, 368);
+        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 332, 90, 28); f.Controls.Add(ex);
         ex.Click += delegate { ShowExceptions(); };
-        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 220, 76, 28); f.Controls.Add(ok);
-        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 220, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 332, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 332, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no; f.AcceptButton = ok;
         ok.Click += delegate
         {
@@ -140,7 +159,7 @@ static class P
                 used.Add(s);
             }
             for (int i = 0; i < 3; i++) LangKey[i] = (string)cb[i].SelectedItem;
-            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked; TypoFix = ct.Checked;
+            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked; TypoFix = ct.Checked; MainLang = LangIds[cm.SelectedIndex]; MainPause = c1.Checked; MainNoTypo = c2.Checked; SkipSecure = c3.Checked; TrayFlags = c4.Checked; shownLang = -1;
             SaveCfg(); LoadCfg(); f.DialogResult = DialogResult.OK;
         };
         f.TopMost = true; f.ShowDialog(); f.Dispose();
@@ -300,7 +319,7 @@ static class P
                     if ((Auto || TypoFix) && first)
                     {
                         List<Rec> snap = new List<Rec>(Buf);
-                        Thread t = new Thread(delegate() { AutoCheck(snap); }); t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
+                        Thread t = new Thread(delegate() { AutoCheck(snap); }); t.IsBackground = true; t.Start();
                     }
                 }
             }
@@ -364,7 +383,23 @@ static class P
     [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IEnumSpellingError { [PreserveSig] int Next([MarshalAs(UnmanagedType.Interface)] out object e); }
 
-    static bool Auto, TypoFix;
+    static bool Auto, TypoFix, TrayFlags; // TrayFlags: у треї прапорці (інакше літери)
+    static bool MainPause = true, MainNoTypo = true, SkipSecure = true; // опції головної мови
+    static int MainLang = 0x409; // головна мова (код, паролі): без опечаткових виправлень, Pause повертає в неї
+    static string[] NoAutoApps = "windowsterminal,cmd,powershell,pwsh,conhost,wsl,wslhost,mintty,putty,code,devenv,idea64,pycharm64,clion64,notepad++,sublime_text".Split(',');
+    static string MainName() { int i = Array.IndexOf(LangIds, MainLang); return i >= 0 ? LangCodes[i] : "EN"; }
+    static List<int> Prio() { List<int> l = new List<int>(Cycle); if (l.Remove(MainLang)) l.Insert(0, MainLang); return l; }
+    static int PauseTarget(int src) { return (MainPause && src != MainLang && Cycle.Contains(MainLang)) ? MainLang : NextLang(src); }
+    static string FgProcess()
+    {
+        try { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
+        catch { return ""; }
+    }
+    static bool PasswordFocused()
+    {
+        try { AutomationElement e = AutomationElement.FocusedElement; return e != null && e.Current.IsPassword; }
+        catch { return false; }
+    }
 
     // Відстань редагування (вставка/видалення/заміна/перестановка сусідніх)
     static int Dist(string a, string b)
@@ -391,7 +426,7 @@ static class P
     static void TypoCheck(ISpellCheckerFactory f, List<Rec> b, int cur, string src)
     {
         foreach (char c in src) if (!char.IsLetter(c)) return;
-        if (src.Length < 4 || char.IsUpper(src[0])) return;
+        if (src.Length < 4 || char.IsUpper(src[0]) || (MainNoTypo && cur == MainLang)) return;
         string tag = SpellTag(cur); if (tag == null || !f.IsSupported(tag)) return;
         System.Runtime.InteropServices.ComTypes.IEnumString e = f.CreateSpellChecker(tag).Suggest(src);
         string[] a = new string[1]; string best = null; int bd = 99; int lim = src.Length >= 7 ? 2 : 1;
@@ -471,7 +506,7 @@ static class P
 
     static void ShowExceptions()
     {
-        Form f = new Form(); f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
+        Form f = new Form(); f.Icon = AppIcon(); f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
         f.ClientSize = new Size(300, 360); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
         Label lb = new Label(); lb.Text = "Слова, які не чіпати (по одному в рядку).\r\nМова - у якій розкладці слово набране."; lb.SetBounds(10, 8, 280, 34); f.Controls.Add(lb);
         TabControl tc = new TabControl(); tc.SetBounds(10, 46, 280, 262); f.Controls.Add(tc);
@@ -537,13 +572,19 @@ static class P
             Log("word len=" + n + " lang=" + cur.ToString("X3") + " text=[" + BufToText(b, n, cur) + "]");
             if (n < 3) return;
             if (!Cycle.Contains(cur)) { Log("  skip: language not in cycle"); return; }
+            if (SkipSecure)
+            {
+                string app = FgProcess();
+                if (Array.IndexOf(NoAutoApps, app) >= 0) { Log("  skip: app " + app); return; }
+                if (PasswordFocused()) { Log("  skip: password field"); return; }
+            }
             ISpellCheckerFactory f = (ISpellCheckerFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")));
             string src = BufToText(b, n, cur);
             foreach (char c in src) if (char.IsDigit(c)) return;
             if (IsException(src, cur)) { Log("  skip: exception"); return; }
             bool hl;
             if (WordOk(f, src, cur, out hl)) { Log("  skip: word ok in current language"); return; }
-            foreach (int lang in Cycle)
+            foreach (int lang in Prio())
             {
                 if (lang == cur || !Auto) continue;
                 string t = BufToText(b, n, lang);
@@ -560,7 +601,7 @@ static class P
         catch { }
     }
 
-    static void ConvertTyped(List<Rec> b, int cur) { ConvertTypedTo(b, NextLang(cur)); }
+    static void ConvertTyped(List<Rec> b, int cur) { ConvertTypedTo(b, PauseTarget(cur)); }
 
     static void ConvertTypedTo(List<Rec> b, int target)
     {
@@ -601,7 +642,7 @@ static class P
         }
         if (string.IsNullOrEmpty(got)) { Restore(old); return; }
         int src = DetectLang(got, cur);
-        int target = NextLang(src);
+        int target = PauseTarget(src);
         string res = ConvertText(got, src, target);
         try { Clipboard.SetText(res); } catch { Restore(old); return; }
         Combo(0x11, 0x56); // Ctrl+V
@@ -664,6 +705,44 @@ static class P
             IntPtr h = b.GetHicon(); Icon ic = (Icon)Icon.FromHandle(h).Clone(); DestroyIcon(h); return ic;
         }
     }
+    static Icon appIcon;
+    static Icon AppIcon()
+    {
+        if (appIcon == null) { try { appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
+        return appIcon;
+    }
+
+    static Icon MakeFlag(int lang)
+    {
+        using (Bitmap b = new Bitmap(16, 16))
+        using (Graphics g = Graphics.FromImage(b))
+        {
+            g.Clear(Color.Transparent);
+            Rectangle r = new Rectangle(0, 2, 16, 12);
+            if (lang == 0x422)       // Україна: блакитний і жовтий
+            {
+                using (Brush t = new SolidBrush(Color.FromArgb(0, 87, 183))) g.FillRectangle(t, r.X, r.Y, 16, 6);
+                using (Brush u = new SolidBrush(Color.FromArgb(255, 215, 0))) g.FillRectangle(u, r.X, r.Y + 6, 16, 6);
+            }
+            else if (lang == 0x419)  // Росія: білий, синій, червоний
+            {
+                g.FillRectangle(Brushes.White, r.X, r.Y, 16, 4);
+                using (Brush m = new SolidBrush(Color.FromArgb(0, 57, 166))) g.FillRectangle(m, r.X, r.Y + 4, 16, 4);
+                using (Brush u = new SolidBrush(Color.FromArgb(213, 43, 30))) g.FillRectangle(u, r.X, r.Y + 8, 16, 4);
+            }
+            else                     // США: смуги і синій кантон
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(200, 30, 50)))
+                    for (int i = 0; i < 12; i++) g.FillRectangle((i / 2) % 2 == 0 ? red : Brushes.White, r.X, r.Y + i, 16, 1);
+                using (Brush blue = new SolidBrush(Color.FromArgb(40, 60, 140))) g.FillRectangle(blue, r.X, r.Y, 8, 6);
+                g.FillRectangle(Brushes.White, r.X + 2, r.Y + 2, 1, 1); g.FillRectangle(Brushes.White, r.X + 5, r.Y + 2, 1, 1);
+                g.FillRectangle(Brushes.White, r.X + 3, r.Y + 4, 1, 1);
+            }
+            using (Pen pen = new Pen(Color.FromArgb(120, 60, 60, 60))) g.DrawRectangle(pen, r.X, r.Y, 15, 11);
+            IntPtr h = b.GetHicon(); Icon ic = (Icon)Icon.FromHandle(h).Clone(); DestroyIcon(h); return ic;
+        }
+    }
+
     static void UpdateTray()
     {
         int l = CurLang();
@@ -677,7 +756,7 @@ static class P
             case 0x422: t = "UA"; c = Color.FromArgb(200, 150, 0); break;
             default: t = l.ToString("X3"); c = Color.Gray; break;
         }
-        Icon old = curIcon; curIcon = MakeIcon(t, c); tray.Icon = curIcon; if (old != null) old.Dispose();
+        Icon old = curIcon; curIcon = (TrayFlags && (l == 0x409 || l == 0x419 || l == 0x422)) ? MakeFlag(l) : MakeIcon(t, c); tray.Icon = curIcon; if (old != null) old.Dispose();
         tray.Text = "KeylaPlus: " + t;
     }
 
