@@ -75,6 +75,7 @@ static class P
         sb.Append("; Головна мова (EN/RU/UA): у ній не виправляються опечатки, Pause повертає в неї.\r\nMain=" + MainName() + "\r\n");
         sb.Append("; Опції головної мови (1 - так, 0 - ні): MainPause - Pause повертає в головну; MainNoTypo - без опечаткових виправлень у ній; SkipSecure - без автовиправлення в полях пароля і програмах зі списку нижче.\r\nMainPause=" + (MainPause ? 1 : 0) + "\r\nMainNoTypo=" + (MainNoTypo ? 1 : 0) + "\r\nSkipSecure=" + (SkipSecure ? 1 : 0) + "\r\n");
         sb.Append("; Програми (імена процесів), де автовиправлення вимкнене; ручний Pause працює.\r\nNoAutoApps=" + string.Join(",", NoAutoApps) + "\r\n");
+        sb.Append("; У полях пароля автоматично вмикати головну мову (1 - так, 0 - ні).\r\nPwdSwitch=" + (PwdSwitch ? 1 : 0) + "\r\n");
         sb.Append("; Значок мови в треї: 1 - прапорці, 0 - літери EN/RU/UA.\r\nTrayFlags=" + (TrayFlags ? 1 : 0) + "\r\n");
         sb.Append("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs=" + TapMs + "\r\n");
         File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
@@ -97,6 +98,7 @@ static class P
         if (d.TryGetValue("Auto", out v)) Auto = (v == "1");
         if (d.TryGetValue("Typo", out v)) TypoFix = (v == "1");
         if (d.TryGetValue("TrayFlags", out v)) TrayFlags = (v == "1");
+        if (d.TryGetValue("PwdSwitch", out v)) PwdSwitch = (v == "1");
         if (d.TryGetValue("Main", out v)) { int mi = Array.IndexOf(LangCodes, v.ToUpperInvariant()); if (mi >= 0) MainLang = LangIds[mi]; }
         if (d.TryGetValue("MainPause", out v)) MainPause = (v == "1");
         if (d.TryGetValue("MainNoTypo", out v)) MainNoTypo = (v == "1");
@@ -142,12 +144,13 @@ static class P
         CheckBox c2 = new CheckBox(); c2.Text = "Не виправляти опечатки в головній мові"; c2.Checked = MainNoTypo; c2.SetBounds(12, 252, 310, 22); f.Controls.Add(c2);
         CheckBox c3 = new CheckBox(); c3.Text = "Не автовиправляти в полях пароля і терміналах"; c3.Checked = SkipSecure; c3.SetBounds(12, 276, 310, 22); f.Controls.Add(c3);
         CheckBox c4 = new CheckBox(); c4.Text = "Значок мови в треї - прапорці (інакше літери)"; c4.Checked = TrayFlags; c4.SetBounds(12, 300, 310, 22); f.Controls.Add(c4);
+        CheckBox c5 = new CheckBox(); c5.Text = "У полях пароля вмикати головну мову"; c5.Checked = PwdSwitch; c5.SetBounds(12, 324, 310, 22); f.Controls.Add(c5);
         new ToolTip().SetToolTip(c3, "Поля пароля і програми зі списку NoAutoApps в KeylaPlus.ini (термінали, редактори коду). Ручний Pause працює скрізь.");
-        f.ClientSize = new Size(330, 368);
-        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 332, 90, 28); f.Controls.Add(ex);
+        f.ClientSize = new Size(330, 394);
+        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 358, 90, 28); f.Controls.Add(ex);
         ex.Click += delegate { ShowExceptions(); };
-        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 332, 76, 28); f.Controls.Add(ok);
-        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 332, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 358, 76, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 358, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no; f.AcceptButton = ok;
         ok.Click += delegate
         {
@@ -159,7 +162,7 @@ static class P
                 used.Add(s);
             }
             for (int i = 0; i < 3; i++) LangKey[i] = (string)cb[i].SelectedItem;
-            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked; TypoFix = ct.Checked; MainLang = LangIds[cm.SelectedIndex]; MainPause = c1.Checked; MainNoTypo = c2.Checked; SkipSecure = c3.Checked; TrayFlags = c4.Checked; shownLang = -1;
+            ConvertName = (string)cc.SelectedItem; Auto = ca.Checked; TypoFix = ct.Checked; MainLang = LangIds[cm.SelectedIndex]; MainPause = c1.Checked; MainNoTypo = c2.Checked; SkipSecure = c3.Checked; TrayFlags = c4.Checked; PwdSwitch = c5.Checked; shownLang = -1;
             SaveCfg(); LoadCfg(); f.DialogResult = DialogResult.OK;
         };
         f.TopMost = true; f.ShowDialog(); f.Dispose();
@@ -383,6 +386,7 @@ static class P
     [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IEnumSpellingError { [PreserveSig] int Next([MarshalAs(UnmanagedType.Interface)] out object e); }
 
+    static bool PwdSwitch = true; // у полях пароля вмикати головну мову
     static bool Auto, TypoFix, TrayFlags; // TrayFlags: у треї прапорці (інакше літери)
     static bool MainPause = true, MainNoTypo = true, SkipSecure = true; // опції головної мови
     static int MainLang = 0x409; // головна мова (код, паролі): без опечаткових виправлень, Pause повертає в неї
@@ -705,6 +709,24 @@ static class P
             IntPtr h = b.GetHicon(); Icon ic = (Icon)Icon.FromHandle(h).Clone(); DestroyIcon(h); return ic;
         }
     }
+    // Фоново стежить за фокусом: коли він потрапляє в поле пароля - вмикає головну мову (один раз за вхід)
+    static void PwdLoop()
+    {
+        bool was = false;
+        while (true)
+        {
+            Thread.Sleep(400);
+            try
+            {
+                if (!PwdSwitch) { was = false; continue; }
+                bool now = PasswordFocused();
+                if (now && !was && Cycle.Contains(MainLang) && CurLang() != MainLang) SwitchTo(MainLang);
+                was = now;
+            }
+            catch { }
+        }
+    }
+
     static Icon appIcon;
     static Icon AppIcon()
     {
@@ -786,6 +808,7 @@ static class P
         hKb = SetWindowsHookEx(13, kbProc, mod, 0);
         hMs = SetWindowsHookEx(14, msProc, mod, 0);
 
+        Thread pw = new Thread(PwdLoop); pw.IsBackground = true; pw.Start();
         tray = new NotifyIcon(); tray.Visible = true;
         ContextMenuStrip menu = new ContextMenuStrip();
         ToolStripMenuItem auto = new ToolStripMenuItem("Автозапуск"); auto.Checked = AutoStart();
