@@ -38,6 +38,9 @@ static class P
     [DllImport("user32.dll")] static extern int ToUnicodeEx(uint vk, uint scan, byte[] state, [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder buf, int len, uint flags, IntPtr hkl);
     [DllImport("user32.dll")] static extern short GetKeyState(int vk);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder name, ref int size);
 
     // ---------- Налаштування ----------
     static string Dir = AppDomain.CurrentDomain.BaseDirectory;
@@ -75,6 +78,7 @@ static class P
         sb.Append("; Головна мова (EN/RU/UA): у ній не виправляються опечатки, Pause повертає в неї.\r\nMain=" + MainName() + "\r\n");
         sb.Append("; Опції головної мови (1 - так, 0 - ні): MainPause - Pause повертає в головну; MainNoTypo - без опечаткових виправлень у ній; SkipSecure - без автовиправлення в полях пароля і програмах зі списку нижче.\r\nMainPause=" + (MainPause ? 1 : 0) + "\r\nMainNoTypo=" + (MainNoTypo ? 1 : 0) + "\r\nSkipSecure=" + (SkipSecure ? 1 : 0) + "\r\n");
         sb.Append("; Програми (імена процесів), де автовиправлення вимкнене; ручний Pause працює.\r\nNoAutoApps=" + string.Join(",", NoAutoApps) + "\r\n");
+        sb.Append("; Програми (імена процесів), у яких мова не перемикається автоматично; клавіші мов і Pause працюють.\r\nNoSwitchApps=" + string.Join(",", NoSwitchApps) + "\r\n");
         sb.Append("; У полях пароля автоматично вмикати головну мову (1 - так, 0 - ні).\r\nPwdSwitch=" + (PwdSwitch ? 1 : 0) + "\r\n");
         sb.Append("; Значок мови в треї: 1 - прапорці, 0 - літери EN/RU/UA.\r\nTrayFlags=" + (TrayFlags ? 1 : 0) + "\r\n");
         sb.Append("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs=" + TapMs + "\r\n");
@@ -103,7 +107,8 @@ static class P
         if (d.TryGetValue("MainPause", out v)) MainPause = (v == "1");
         if (d.TryGetValue("MainNoTypo", out v)) MainNoTypo = (v == "1");
         if (d.TryGetValue("SkipSecure", out v)) SkipSecure = (v == "1");
-        if (d.TryGetValue("NoAutoApps", out v)) { List<string> na = new List<string>(); foreach (string x in v.Split(',')) if (x.Trim().Length > 0) na.Add(x.Trim().ToLowerInvariant()); NoAutoApps = na.ToArray(); }
+        if (d.TryGetValue("NoAutoApps", out v)) NoAutoApps = ParseApps(v.Split(','));
+        if (d.TryGetValue("NoSwitchApps", out v)) NoSwitchApps = ParseApps(v.Split(','));
         if (d.TryGetValue("Convert", out v) && v.Length > 0)
         { try { ConvertVk = (uint)(int)Enum.Parse(typeof(Keys), v, true); ConvertName = v; } catch { } }
         TapMap.Clear(); CapsLang = 0; Cycle.Clear();
@@ -115,9 +120,11 @@ static class P
         }
     }
 
+    static readonly Font UiFont = new Font("Segoe UI", 8.5f);
+
     static void ShowSettings()
     {
-        Form f = new Form(); f.Icon = AppIcon(); f.Text = "Налаштування KeylaPlus"; f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        Form f = new Form(); f.Icon = AppIcon(); f.Font = UiFont; f.Text = "Налаштування KeylaPlus"; f.FormBorderStyle = FormBorderStyle.FixedDialog;
         f.StartPosition = FormStartPosition.CenterScreen; f.MaximizeBox = false; f.MinimizeBox = false; f.ClientSize = new Size(330, 200);
         string[] full = { "EN - англійська (США)", "RU - російська", "UA - українська" };
         ComboBox[] cb = new ComboBox[3];
@@ -147,9 +154,11 @@ static class P
         CheckBox c5 = new CheckBox(); c5.Text = "У полях пароля вмикати головну мову"; c5.Checked = PwdSwitch; c5.SetBounds(12, 324, 310, 22); f.Controls.Add(c5);
         new ToolTip().SetToolTip(c3, "Поля пароля і програми зі списку NoAutoApps в KeylaPlus.ini (термінали, редактори коду). Ручний Pause працює скрізь.");
         f.ClientSize = new Size(330, 394);
-        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 358, 90, 28); f.Controls.Add(ex);
+        Button ex = new Button(); ex.Text = "Винятки..."; ex.SetBounds(12, 358, 72, 28); f.Controls.Add(ex);
         ex.Click += delegate { ShowExceptions(); };
-        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(160, 358, 76, 28); f.Controls.Add(ok);
+        Button ap = new Button(); ap.Text = "Програми..."; ap.SetBounds(88, 358, 80, 28); f.Controls.Add(ap);
+        ap.Click += delegate { ShowApps(); };
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(172, 358, 66, 28); f.Controls.Add(ok);
         Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(242, 358, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
         f.CancelButton = no; f.AcceptButton = ok;
         ok.Click += delegate
@@ -394,11 +403,35 @@ static class P
     static string MainName() { int i = Array.IndexOf(LangIds, MainLang); return i >= 0 ? LangCodes[i] : "EN"; }
     static List<int> Prio() { List<int> l = new List<int>(Cycle); if (l.Remove(MainLang)) l.Insert(0, MainLang); return l; }
     static int PauseTarget(int src) { return (MainPause && src != MainLang && Cycle.Contains(MainLang)) ? MainLang : NextLang(src); }
+    // Ім'я процесу активного вікна без .exe (швидкий спосіб: викликається з хука на кожне натискання)
     static string FgProcess()
     {
-        try { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
-        catch { return ""; }
+        uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return "";
+        try
+        {
+            StringBuilder sb = new StringBuilder(1024); int n = sb.Capacity;
+            return QueryFullProcessImageName(h, 0, sb, ref n) ? AppName(sb.ToString()) : "";
+        }
+        finally { CloseHandle(h); }
     }
+    // "C:\x\Game.exe", "game.exe", "Game" -> "game"
+    static string AppName(string s)
+    {
+        s = s.Trim().Trim('"').ToLowerInvariant();
+        s = s.Substring(s.LastIndexOf('\\') + 1);
+        return s.EndsWith(".exe") ? s.Substring(0, s.Length - 4) : s;
+    }
+    static string[] ParseApps(IEnumerable<string> items)
+    {
+        List<string> l = new List<string>();
+        foreach (string x in items) { string a = AppName(x); if (a.Length > 0 && !l.Contains(a)) l.Add(a); }
+        return l.ToArray();
+    }
+
+    static string[] NoSwitchApps = new string[0]; // тут мова сама не перемикається
+    static bool FgNoSwitch() { return NoSwitchApps.Length > 0 && Array.IndexOf(NoSwitchApps, FgProcess()) >= 0; }
     static bool PasswordFocused()
     {
         try { AutomationElement e = AutomationElement.FocusedElement; return e != null && e.Current.IsPassword; }
@@ -510,7 +543,7 @@ static class P
 
     static void ShowExceptions()
     {
-        Form f = new Form(); f.Icon = AppIcon(); f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
+        Form f = new Form(); f.Icon = AppIcon(); f.Font = UiFont; f.Text = "Винятки автовиправлення"; f.StartPosition = FormStartPosition.CenterScreen;
         f.ClientSize = new Size(300, 360); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
         Label lb = new Label(); lb.Text = "Слова, які не чіпати (по одному в рядку).\r\nМова - у якій розкладці слово набране."; lb.SetBounds(10, 8, 280, 34); f.Controls.Add(lb);
         TabControl tc = new TabControl(); tc.SetBounds(10, 46, 280, 262); f.Controls.Add(tc);
@@ -531,6 +564,50 @@ static class P
             string[] all = new string[0]; List<string> lines = new List<string>();
             for (int i = 0; i < 4; i++) { lines.Add("[" + ExcNames[i] + "]"); lines.AddRange(tbs[i].Text.Split('\n')); }
             Exc = ParseExc(lines.ToArray()); SaveExc(); f.DialogResult = DialogResult.OK;
+        };
+        f.TopMost = true; f.ShowDialog(); f.Dispose();
+    }
+
+    static void ShowApps()
+    {
+        Form f = new Form(); f.Icon = AppIcon(); f.Font = UiFont; f.Text = "Програми без автоперемикання"; f.StartPosition = FormStartPosition.CenterScreen;
+        f.ClientSize = new Size(300, 360); f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false;
+        Label lb = new Label(); lb.Text = "Тут мова сама не перемикається.\r\nВиберіть запущену, впишіть ім'я або вкажіть exe."; lb.SetBounds(10, 8, 280, 34); f.Controls.Add(lb);
+        ComboBox cb = new ComboBox(); cb.SetBounds(10, 48, 192, 24); f.Controls.Add(cb);
+        List<string> run = new List<string>();
+        foreach (Process p in Process.GetProcesses())
+        {
+            try { string a = p.ProcessName.ToLowerInvariant(); if (p.MainWindowHandle != IntPtr.Zero && p.Id != Process.GetCurrentProcess().Id && !run.Contains(a)) run.Add(a); }
+            catch { }
+        }
+        run.Sort(); cb.Items.AddRange(run.ToArray());
+        Button add = new Button(); add.Text = "Додати"; add.SetBounds(212, 46, 78, 28); f.Controls.Add(add);
+        ListBox ls = new ListBox(); ls.SetBounds(10, 80, 280, 230); ls.SelectionMode = SelectionMode.MultiExtended; ls.Sorted = true; f.Controls.Add(ls);
+        ls.Items.AddRange(NoSwitchApps);
+        Action<string> put = delegate(string s) { string a = AppName(s); if (a.Length > 0 && !ls.Items.Contains(a)) ls.Items.Add(a); };
+        add.Click += delegate { put(cb.Text); cb.Text = ""; };
+        Button br = new Button(); br.Text = "Файл..."; br.SetBounds(10, 320, 68, 28); f.Controls.Add(br);
+        br.Click += delegate
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Filter = "Програми (*.exe)|*.exe"; d.Multiselect = true;
+                if (d.ShowDialog(f) == DialogResult.OK) foreach (string x in d.FileNames) put(x);
+            }
+        };
+        Button del = new Button(); del.Text = "Видалити"; del.SetBounds(82, 320, 72, 28); f.Controls.Add(del);
+        del.Click += delegate { while (ls.SelectedIndices.Count > 0) ls.Items.RemoveAt(ls.SelectedIndices[0]); };
+        ls.KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) del.PerformClick(); };
+        Button ok = new Button(); ok.Text = "OK"; ok.SetBounds(158, 320, 56, 28); f.Controls.Add(ok);
+        Button no = new Button(); no.Text = "Скасувати"; no.SetBounds(218, 320, 76, 28); no.DialogResult = DialogResult.Cancel; f.Controls.Add(no);
+        f.CancelButton = no;
+        cb.Enter += delegate { f.AcceptButton = add; };
+        cb.Leave += delegate { f.AcceptButton = ok; };
+        ok.Click += delegate
+        {
+            put(cb.Text); // вписане, але не додане кнопкою
+            string[] a = new string[ls.Items.Count]; ls.Items.CopyTo(a, 0);
+            NoSwitchApps = ParseApps(a); SaveCfg(); f.DialogResult = DialogResult.OK;
         };
         f.TopMost = true; f.ShowDialog(); f.Dispose();
     }
@@ -588,9 +665,11 @@ static class P
             if (IsException(src, cur)) { Log("  skip: exception"); return; }
             bool hl;
             if (WordOk(f, src, cur, out hl)) { Log("  skip: word ok in current language"); return; }
+            bool noSwitch = FgNoSwitch();
+            if (noSwitch) Log("  no auto switch in this app");
             foreach (int lang in Prio())
             {
-                if (lang == cur || !Auto) continue;
+                if (lang == cur || !Auto || noSwitch) continue;
                 string t = BufToText(b, n, lang);
                 if (WordOk(f, t, lang, out hl) && hl)
                 {
@@ -718,7 +797,7 @@ static class P
             Thread.Sleep(400);
             try
             {
-                if (!PwdSwitch) { was = false; continue; }
+                if (!PwdSwitch || FgNoSwitch()) { was = false; continue; }
                 bool now = PasswordFocused();
                 if (now && !was && Cycle.Contains(MainLang) && CurLang() != MainLang) SwitchTo(MainLang);
                 was = now;
@@ -800,6 +879,7 @@ static class P
         Mutex mx = new Mutex(true, "KeylaPlus_single_instance", out created);
         if (!created) return;
         Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         LoadCfg(); LoadExceptions();
 
         if ((GetKeyState(0x14) & 1) != 0 && CapsLang != 0) Tap(0x14); // вимкнути вже ввімкнений Caps
@@ -815,6 +895,7 @@ static class P
         auto.Click += delegate { SetAutoStart(!auto.Checked); auto.Checked = AutoStart(); };
         menu.Items.Add(auto);
         menu.Items.Add("Налаштування...", null, delegate { ShowSettings(); });
+        menu.Items.Add("Програми без автоперемикання...", null, delegate { ShowApps(); });
         menu.Items.Add("Відкрити ini", null, delegate { Process.Start("notepad.exe", "\"" + IniPath + "\""); });
         menu.Items.Add("Перезапустити", null, delegate { Process.Start(Application.ExecutablePath); tray.Visible = false; Environment.Exit(0); });
         menu.Items.Add(new ToolStripSeparator());
