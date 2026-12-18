@@ -1272,7 +1272,12 @@ static class P
             }
         }
         int l = isApp ? CurLang() : (lastAppWnd != IntPtr.Zero ? LangOfWnd(lastAppWnd, lastAppFg) : CurLang());
-        if (l == 0) return;
+        if (l == 0)
+        {
+            if (curIcon != null) return;
+            l = (int)((long)GetKeyboardLayout(0) & 0xFFFF);
+            if (l == 0) l = MainLang;
+        }
         bool pState = Paused;
         if (l == shownLang && pState == shownPaused) return;
         shownLang = l; shownPaused = pState;
@@ -1338,7 +1343,10 @@ static class P
 
         bool restart = false;
         Thread pw = new Thread(PwdLoop); pw.IsBackground = true; pw.Start();
-        tray = new NotifyIcon(); tray.Visible = true;
+        tray = new NotifyIcon();
+        tray.Icon = AppIcon();
+        tray.Text = "KeylaPlus";
+        tray.Visible = true;
         ContextMenuStrip menu = new ContextMenuStrip();
         ToolStripMenuItem miPause = new ToolStripMenuItem("Призупинити KeylaPlus");
         miPause.Click += delegate
