@@ -247,11 +247,8 @@ static class P
     {
         IntPtr fg = GetForegroundWindow();
         IntPtr focus = FocusWnd();
-        if (focus == IntPtr.Zero) return fg;
-        if (fg == IntPtr.Zero) return focus;
-        uint p1, p2;
-        if (GetWindowThreadProcessId(focus, out p1) != GetWindowThreadProcessId(fg, out p2)) return focus;
-        return fg;
+        // Запит зміни мови, надісланий самому діалогу (#32770), ігнорується - треба слати елементу з фокусом
+        return focus != IntPtr.Zero ? focus : fg;
     }
     static IntPtr FindHkl(int lang)
     {
@@ -286,7 +283,11 @@ static class P
         IntPtr h = FindHkl(lang);
         if (h == IntPtr.Zero) return;
         IntPtr w = TargetWnd();
-        if (w != IntPtr.Zero) PostMessage(w, 0x0050, IntPtr.Zero, h); // WM_INPUTLANGCHANGEREQUEST
+        if (w == IntPtr.Zero) return;
+        PostMessage(w, 0x0050, IntPtr.Zero, h); // WM_INPUTLANGCHANGEREQUEST
+        IntPtr fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero && fg != w) // запасний варіант: якщо елемент з фокусом не відреагував - надіслати вікну
+            ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(150); try { if (CurLang() != lang) PostMessage(fg, 0x0050, IntPtr.Zero, h); } catch { } });
     }
     static bool SwitchToAndWait(int lang, IntPtr h)
     {
