@@ -27,3 +27,5 @@ The working copy that is actually used lives outside the repo: `D:\Programs\Util
 - `--sim`: hooks also accept injected keys (for scripted tests with SendInput); never use it day to day.
 - Unit tests: `cargo test --release` in `rs\`.
 - Updates: tray menu - "Check for updates" downloads `KeylaPlus.exe` from the latest GitHub release and restarts (only on click, nothing is sent by itself). A release must contain an asset named exactly `KeylaPlus.exe` and a tag like `v1.0.1`.
+
+License: [MIT](LICENSE).
