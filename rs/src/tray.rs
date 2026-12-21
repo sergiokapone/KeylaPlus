@@ -317,13 +317,15 @@ fn show_menu(hwnd: HWND) {
         add(chk(c.auto), 2, "Автовиправлення при пробілі");
         if !app.is_empty() { add(chk(c.no_switch_apps.contains(&app)), 3, &format!("Не автоперемикати в {}", app)); }
         sep();
-        add(chk(autostart()), 4, "Автозапуск");
         add(MENU_ITEM_FLAGS(0), 5, "Налаштування...");
         add(MENU_ITEM_FLAGS(0), 6, "Програми-винятки...");
+        add(chk(autostart()), 4, "Автозапуск");
+        sep();
         add(MENU_ITEM_FLAGS(0), 7, "Відкрити ini");
         add(MENU_ITEM_FLAGS(0), 8, "Перечитати ini");
-        add(MENU_ITEM_FLAGS(0), 9, "Перезапустити");
+        sep();
         add(MENU_ITEM_FLAGS(0), 12, &format!("Перевірити оновлення (v{})...", crate::update::VERSION));
+        add(MENU_ITEM_FLAGS(0), 9, "Перезапустити");
         sep();
         add(MENU_ITEM_FLAGS(0), 10, "Вихід");
         let mut pt = POINT::default();
