@@ -42,9 +42,12 @@ pub fn buf_clear() {
 }
 
 // ---------- Хуки ----------
-struct HookSt { down: HashSet<u32>, swallow_up: HashSet<u32>, tap_vk: u32, tap_time: u32 }
+/// peak - які модифікатори були натиснуті разом за поточний "епізод" (для акордів Ctrl+Shift); dirty - у ньому була
+/// звичайна клавіша чи клік мишею, тоді акорд з одних модифікаторів не спрацьовує.
+#[derive(Default)]
+struct HookSt { down: HashSet<u32>, swallow_up: HashSet<u32>, tap_vk: u32, tap_time: u32, peak: u8, peak_t: u32, dirty: bool }
 static HS: OnceLock<Mutex<HookSt>> = OnceLock::new();
-fn hs() -> &'static Mutex<HookSt> { HS.get_or_init(|| Mutex::new(HookSt { down: HashSet::new(), swallow_up: HashSet::new(), tap_vk: 0, tap_time: 0 })) }
+fn hs() -> &'static Mutex<HookSt> { HS.get_or_init(|| Mutex::new(HookSt::default())) }
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
@@ -63,7 +66,7 @@ pub fn after_load() {
 pub fn reset_hook_state() {
     buf_clear();
     let mut h = lock(hs());
-    h.down.clear(); h.swallow_up.clear(); h.tap_vk = 0;
+    h.down.clear(); h.swallow_up.clear(); h.tap_vk = 0; h.peak = 0;
 }
 
 /// Хуки живуть в окремому потоці, який нічого більше не робить: якщо хук не відповідає ~300 мс
@@ -93,7 +96,7 @@ unsafe extern "system" fn ms_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let m = w.0 as u32;
         if m == 0x201 || m == 0x204 || m == 0x207 {
             let _ = catch_unwind(|| {
-                lock(hs()).tap_vk = 0;
+                { let mut h = lock(hs()); h.tap_vk = 0; h.dirty = true; }
                 buf_clear();
                 bump_pwd_check();
             });
@@ -122,7 +125,37 @@ fn is_alt(v: u32) -> bool { v == 0x12 || v == 0xA4 || v == 0xA5 }
 fn is_win(v: u32) -> bool { v == 0x5B || v == 0x5C }
 fn held(h: &HookSt, f: fn(u32) -> bool) -> bool { h.down.iter().any(|&v| f(v)) }
 
+fn mod_bit(v: u32) -> u8 { if is_shift(v) { cfg::M_SHIFT } else if is_ctrl(v) { cfg::M_CTRL } else if is_alt(v) { cfg::M_ALT } else if is_win(v) { cfg::M_WIN } else { 0 } }
+fn cur_mods(h: &HookSt) -> u8 { h.down.iter().fold(0, |a, &v| a | mod_bit(v)) }
+fn find_chord(c: &Config, mods: u8, key: u32) -> Option<cfg::Act> { c.chords.iter().find(|(ch, _)| ch.key == key && ch.mods == mods).map(|(_, a)| *a) }
+
+/// Наступна мова по колу LangOrder (з тих, що встановлені).
+#[cfg_attr(test, allow(dead_code))]
+fn cycle_next(c: &Config) {
+    if c.cycle.len() < 2 { return; }
+    let cur = cur_lang();
+    let start = c.cycle.iter().position(|&x| x == cur).map_or(0, |i| i + 1);
+    for k in 0..c.cycle.len() {
+        let l = c.cycle[(start + k) % c.cycle.len()];
+        if l != cur && find_hkl(l).is_some() { switch_to(l); buf_clear(); return; }
+    }
+}
+/// Виконати дію акорду. mods - модифікатори, які ще затиснуті (Alt/Win без "іншої клавіші" відкрили б меню/Start).
+#[allow(unused_variables)]
+fn fire(c: &Config, a: cfg::Act, mods: u8) {
+    #[cfg(test)]
+    { FIRED.with(|f| f.borrow_mut().push(a)); return; }
+    #[cfg(not(test))]
+    {
+        if mods & (cfg::M_ALT | cfg::M_WIN) != 0 { tap(0xE8); }
+        match a { cfg::Act::Lang(l) => { switch_to(l); buf_clear(); } cfg::Act::Cycle => cycle_next(c) }
+    }
+}
+#[cfg(test)]
+thread_local! { static FIRED: std::cell::RefCell<Vec<cfg::Act>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
 fn prune_down(h: &mut HookSt, except: u32) {
+    if cfg!(test) { return; } // у тестах клавіші штучні, GetAsyncKeyState їх не бачить
     let stale: Vec<u32> = h.down.iter().copied().filter(|&v| v != except && !h.swallow_up.contains(&v) && !async_down(v)).collect();
     for v in stale { h.down.remove(&v); }
 }
@@ -138,6 +171,14 @@ fn handle_in(c: &Config, h: &mut HookSt, vk: u32, scan: u32, time: u32, is_down:
     if !is_down {
         h.down.remove(&vk);
         if h.swallow_up.remove(&vk) { return true; }
+        if h.down.is_empty() && h.peak != 0 {
+            // відпущено все: акорд з одних модифікаторів (Ctrl+Shift) - якщо між ними не було інших клавіш і вклалися в TapMs
+            let (peak, ok) = (h.peak, !h.dirty && time.wrapping_sub(h.peak_t) <= c.tap_ms);
+            h.peak = 0;
+            if ok {
+                if let Some(a) = find_chord(c, peak, 0) { h.tap_vk = 0; fire(c, a, 0); return false; }
+            }
+        }
         if h.tap_vk == vk && h.down.is_empty() && time.wrapping_sub(h.tap_time) <= c.tap_ms {
             if let Some(&(_, lang)) = c.tap_map.iter().find(|(v, _)| *v == vk) {
                 if is_alt(vk) { tap(0xE8); } // щоб одиночний Alt не відкрив меню програми
@@ -161,6 +202,9 @@ fn handle_in(c: &Config, h: &mut HookSt, vk: u32, scan: u32, time: u32, is_down:
     if is_shift(vk) || is_ctrl(vk) || is_alt(vk) {
         if !repeat {
             if (is_shift(vk) && (held(h, is_alt) || held(h, is_ctrl))) || ((is_alt(vk) || is_ctrl(vk)) && held(h, is_shift)) { buf_clear(); }
+            if h.down.is_empty() { h.peak = mod_bit(vk); h.peak_t = time; h.dirty = false; }
+            else if h.peak != 0 && !h.dirty { h.peak |= mod_bit(vk); }
+            else { h.dirty = true; }
             h.tap_vk = if h.down.is_empty() { vk } else { 0 };
             h.tap_time = time;
             h.down.insert(vk);
@@ -169,7 +213,16 @@ fn handle_in(c: &Config, h: &mut HookSt, vk: u32, scan: u32, time: u32, is_down:
     }
     h.down.insert(vk);
     h.tap_vk = 0;
+    h.dirty = true;
     if is_win(vk) { return false; }
+
+    // акорд "модифікатори + клавіша" (Ctrl+Space, Win+Space): клавішу поглинаємо, дію виконуємо один раз
+    if let Some(a) = find_chord(c, cur_mods(h), vk) {
+        let m = cur_mods(h);
+        h.swallow_up.insert(vk);
+        if !repeat { buf_clear(); fire(c, a, m); }
+        return true;
+    }
 
     if vk == c.convert_vk && !held(h, is_ctrl) && !held(h, is_alt) && !held(h, is_win) && !held(h, is_shift) {
         h.swallow_up.insert(vk);
@@ -605,7 +658,7 @@ mod tests {
     fn bench() {
         use std::time::Instant;
         let c = Config::default();
-        let mut h = HookSt { down: HashSet::new(), swallow_up: HashSet::new(), tap_vk: 0, tap_time: 0 };
+        let mut h = HookSt::default();
         let n = 200_000u32;
         let t = Instant::now();
         for i in 0..n { handle_in(&c, &mut h, 0x41 + (i % 26), 0x1E, i, true); handle_in(&c, &mut h, 0x41 + (i % 26), 0x1E, i, false); }
@@ -651,7 +704,7 @@ mod tests {
     fn fresh() -> (Config, HookSt) {
         lock(&BUF).reset();
         *lock(&LAST_AUTO) = None;
-        (Config::default(), HookSt { down: HashSet::new(), swallow_up: HashSet::new(), tap_vk: 0, tap_time: 0 })
+        (Config::default(), HookSt::default())
     }
     fn press(c: &Config, h: &mut HookSt, vk: u32, scan: u32) {
         handle_in(c, h, vk, scan, 0, true);
@@ -697,6 +750,97 @@ mod tests {
         assert_eq!(c.caps_lang, 0x409);
         assert!(handle_in(&c, &mut h, 0x14, 0x3A, 0, true));
         assert!(handle_in(&c, &mut h, 0x14, 0x3A, 0, false)); // і відпускання теж
+    }
+    // ---- акорди ----
+    fn chord_cfg(keys: [&str; 3], cycle: &str) -> Config {
+        let mut c = Config::default();
+        c.lang_key = keys.map(|s| s.to_string());
+        c.cycle_key = cycle.to_string();
+        c.recompute();
+        c
+    }
+    fn fired() -> Vec<cfg::Act> { FIRED.with(|f| std::mem::take(&mut *f.borrow_mut())) }
+    #[test]
+    fn chord_with_key_is_swallowed_and_fires_once() {
+        let _g = lock(&SERIAL);
+        let (_, mut h) = fresh();
+        let c = chord_cfg(["Ctrl+Space", "", ""], "");
+        handle_in(&c, &mut h, 0xA2, 0x1D, 0, true);
+        assert!(handle_in(&c, &mut h, 0x20, 0x39, 5, true));
+        assert!(handle_in(&c, &mut h, 0x20, 0x39, 6, true)); // автоповтор: поглинається, але не стріляє знову
+        assert!(handle_in(&c, &mut h, 0x20, 0x39, 7, false));
+        assert!(!handle_in(&c, &mut h, 0xA2, 0x1D, 8, false));
+        assert_eq!(fired(), vec![cfg::Act::Lang(0x409)]);
+        assert!(recs().is_empty()); // пробіл не потрапив у буфер слів
+    }
+    #[test]
+    fn chord_needs_exact_modifiers() {
+        let _g = lock(&SERIAL);
+        let (_, mut h) = fresh();
+        let c = chord_cfg(["Ctrl+Space", "", ""], "");
+        handle_in(&c, &mut h, 0xA2, 0x1D, 0, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 1, true); // Ctrl+Shift+Space - не наш акорд
+        assert!(!handle_in(&c, &mut h, 0x20, 0x39, 2, true));
+        assert!(fired().is_empty());
+        // а Space без модифікаторів - звичайний пробіл
+        let (_, mut h2) = fresh();
+        assert!(!handle_in(&c, &mut h2, 0x20, 0x39, 0, true));
+        assert!(fired().is_empty());
+    }
+    #[test]
+    fn modifier_only_chord_cycle() {
+        let _g = lock(&SERIAL);
+        let (_, mut h) = fresh();
+        let c = chord_cfg(["", "", ""], "Ctrl+Shift");
+        handle_in(&c, &mut h, 0xA2, 0x1D, 0, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 10, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 20, false);
+        assert!(fired().is_empty()); // ще тримається Ctrl
+        handle_in(&c, &mut h, 0xA2, 0x1D, 30, false);
+        assert_eq!(fired(), vec![cfg::Act::Cycle]);
+        // у зворотному порядку теж
+        handle_in(&c, &mut h, 0xA0, 0x2A, 100, true);
+        handle_in(&c, &mut h, 0xA2, 0x1D, 110, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 120, false);
+        handle_in(&c, &mut h, 0xA2, 0x1D, 130, false);
+        assert_eq!(fired(), vec![cfg::Act::Cycle]);
+    }
+    #[test]
+    fn modifier_only_chord_cancelled_by_key_or_slow() {
+        let _g = lock(&SERIAL);
+        let (_, mut h) = fresh();
+        let c = chord_cfg(["", "", ""], "Ctrl+Shift");
+        // між модифікаторами натиснули літеру (Ctrl+Shift+A)
+        handle_in(&c, &mut h, 0xA2, 0x1D, 0, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 1, true);
+        handle_in(&c, &mut h, 0x41, 0x1E, 2, true);
+        handle_in(&c, &mut h, 0x41, 0x1E, 3, false);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 4, false);
+        handle_in(&c, &mut h, 0xA2, 0x1D, 5, false);
+        assert!(fired().is_empty());
+        // надто довго (> TapMs)
+        handle_in(&c, &mut h, 0xA2, 0x1D, 1000, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 1001, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 3000, false);
+        handle_in(&c, &mut h, 0xA2, 0x1D, 3001, false);
+        assert!(fired().is_empty());
+        // Ctrl+Shift+Alt - не наш акорд
+        handle_in(&c, &mut h, 0xA2, 0x1D, 5000, true);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 5001, true);
+        handle_in(&c, &mut h, 0xA4, 0x38, 5002, true);
+        for (v, t) in [(0xA4, 5003), (0xA0, 5004), (0xA2, 5005)] { handle_in(&c, &mut h, v, 0, t, false); }
+        assert!(fired().is_empty());
+    }
+    #[test]
+    fn single_ctrl_tap_unaffected_by_ctrl_shift_chord() {
+        // Ctrl і Shift, натиснуті разом, не вважаються одиночним тапом жодної з них
+        let _g = lock(&SERIAL);
+        let (_, mut h) = fresh();
+        let c = chord_cfg(["", "", ""], "Ctrl+Shift");
+        handle_in(&c, &mut h, 0xA2, 0x1D, 0, true);
+        assert_eq!(h.tap_vk, 0xA2);
+        handle_in(&c, &mut h, 0xA0, 0x2A, 1, true);
+        assert_eq!(h.tap_vk, 0);
     }
     #[test]
     fn dist_edge_cases() {

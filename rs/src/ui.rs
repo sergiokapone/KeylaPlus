@@ -248,10 +248,15 @@ pub fn show_settings() {
     let full = ["EN - англійська (США)", "RU - російська", "UA - українська"];
     let keys: Vec<String> = KEY_NAMES.iter().map(|s| s.to_string()).collect();
     let mut cb_keys = vec![];
+    let mut lists: Vec<Vec<String>> = vec![];
     for i in 0..3 {
         d.label(full[i], 12, 18 + i as i32 * 30, 178, 20);
-        let sel = KEY_NAMES.iter().position(|k| *k == c.lang_key[i]);
-        cb_keys.push(d.combo(&keys, sel, 196, 14 + i as i32 * 30, 150, 10 + i as i32));
+        // акорд з ini (Ctrl+Space...) показуємо в списку як є, щоб "OK" його не стер
+        let mut l = keys.clone();
+        if !c.lang_key[i].is_empty() && !l.contains(&c.lang_key[i]) { l.push(c.lang_key[i].clone()); }
+        let sel = l.iter().position(|k| *k == c.lang_key[i]);
+        cb_keys.push(d.combo(&l, sel, 196, 14 + i as i32 * 30, 150, 10 + i as i32));
+        lists.push(l);
     }
     d.label("Виправити текст", 12, 108, 178, 20);
     let mut conv: Vec<String> = ["Pause", "Scroll", "F9", "F10", "F11", "F12"].iter().map(|s| s.to_string()).collect();
@@ -300,17 +305,16 @@ pub fn show_settings() {
             ID_CANCEL => done.set(true),
             ID_OK => {
                 let sel = |h: HWND| msg(h, CB_GETCURSEL_, 0, 0).max(0) as usize;
+                let keys: Vec<String> = (0..3).map(|i| lists[i][sel(cb_keys[i]).min(lists[i].len() - 1)].clone()).collect();
                 let mut used: Vec<&str> = vec![];
-                for h in &cb_keys {
-                    let k = KEY_NAMES[sel(*h).min(KEY_NAMES.len() - 1)];
-                    if !k.is_empty() && used.contains(&k) {
+                for k in &keys {
+                    if !k.is_empty() && used.contains(&k.as_str()) {
                         unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(format!("Клавіша {} вказана двічі.", k)), w!("KeylaPlus"), MB_OK | MB_ICONWARNING); }
                         return;
                     }
                     used.push(k);
                 }
                 let chk = |h: HWND| msg(h, BM_GETCHECK_, 0, 0) == 1;
-                let keys: Vec<String> = cb_keys.iter().map(|h| KEY_NAMES[sel(*h).min(KEY_NAMES.len() - 1)].to_string()).collect();
                 let conv_name = { let h = cb_conv; let i = sel(h); let n = msg(h, CB_GETLBTEXTLEN_, i, 0).max(0) as usize; let mut b = vec![0u16; n + 1]; msg(h, CB_GETLBTEXT_, i, b.as_mut_ptr() as isize); String::from_utf16_lossy(&b[..n]) };
                 let tap_ms = text_of(ed).trim().parse::<u32>().unwrap_or(700).clamp(100, 3000);
                 update_cfg(|c| {

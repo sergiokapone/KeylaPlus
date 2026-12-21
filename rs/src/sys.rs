@@ -186,11 +186,11 @@ pub fn password_focused() -> bool {
     }
 }
 
-// ---------- Журнал: створіть порожній файл KeylaPlus.debug поруч з exe ----------
+// ---------- Журнал: вмикається в ini (Debug=1), пишеться в KeylaPlus.log поруч з exe ----------
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 pub fn log(s: &str) {
+    if !cfg::cfg().debug { return; }
     let d = cfg::dir();
-    if !d.join("KeylaPlus.debug").exists() { return; }
     let _g = lock(&LOG_LOCK);
     let p = d.join("KeylaPlus.log");
     if let Ok(m) = std::fs::metadata(&p) {

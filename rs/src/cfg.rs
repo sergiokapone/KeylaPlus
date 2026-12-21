@@ -24,6 +24,18 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| 
 pub fn lang_idx(id: i32) -> Option<usize> { LANG_IDS.iter().position(|&x| x == id) }
 pub fn lang_code(id: i32) -> &'static str { lang_idx(id).map(|i| LANG_CODES[i]).unwrap_or("") }
 
+/// Біти модифікаторів акорду.
+pub const M_SHIFT: u8 = 1;
+pub const M_CTRL: u8 = 2;
+pub const M_ALT: u8 = 4;
+pub const M_WIN: u8 = 8;
+/// Акорд: модифікатори + (звичайна клавіша | нічого, якщо лише модифікатори, напр. Ctrl+Shift).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Chord { pub mods: u8, pub key: u32 }
+/// Що робить акорд: пряма мова або наступна по колу.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act { Lang(i32), Cycle }
+
 #[derive(Clone)]
 pub struct Config {
     pub lang_key: [String; 3],
@@ -33,6 +45,8 @@ pub struct Config {
     pub caps_lang: i32,
     pub tap_ms: u32,
     pub tap_map: Vec<(u32, i32)>, // vk модифікатора -> мова
+    pub cycle_key: String,         // клавіша/акорд "наступна мова по колу"
+    pub chords: Vec<(Chord, Act)>,
     pub cycle: Vec<i32>,
     pub auto: bool,
     pub typo: bool,
@@ -41,6 +55,7 @@ pub struct Config {
     pub main_pause: bool,
     pub main_no_typo: bool,
     pub skip_secure: bool,
+    pub debug: bool,
     pub main_lang: i32,
     pub no_auto_apps: Vec<String>,
     pub no_switch_apps: Vec<String>,
@@ -56,6 +71,8 @@ impl Default for Config {
             caps_lang: 0,
             tap_ms: 700,
             tap_map: vec![],
+            cycle_key: String::new(),
+            chords: vec![],
             cycle: vec![],
             auto: false,
             typo: false,
@@ -64,6 +81,7 @@ impl Default for Config {
             main_pause: true,
             main_no_typo: true,
             skip_secure: true,
+            debug: false,
             main_lang: 0x409,
             no_auto_apps: parse_apps(NO_AUTO_DEFAULT.split(',')),
             no_switch_apps: vec![],
@@ -86,18 +104,25 @@ impl Config {
     }
     pub fn recompute(&mut self) {
         let mut tap = vec![];
+        let mut chords = vec![];
         let mut caps = 0;
+        let mut bound = [false; 3];
         for i in 0..3 {
-            let vk = name_vk(&self.lang_key[i]);
-            if vk == 0x14 { caps = LANG_IDS[i]; } else if vk != 0 { tap.push((vk, LANG_IDS[i])); }
+            let k = &self.lang_key[i];
+            let vk = name_vk(k);
+            if vk == 0x14 { caps = LANG_IDS[i]; bound[i] = true; }
+            else if vk != 0 { tap.push((vk, LANG_IDS[i])); bound[i] = true; }
+            else if let Some(ch) = parse_chord(k) { chords.push((ch, Act::Lang(LANG_IDS[i]))); bound[i] = true; }
         }
+        let cyc_chord = parse_chord(&self.cycle_key);
+        if let Some(ch) = cyc_chord { chords.push((ch, Act::Cycle)); }
+        // Лише клавіша "по колу", без прямих клавіш: у цикл беремо всі мови (зайву вимикають порожнім значенням тільки поряд з прямими)
+        if cyc_chord.is_some() && !bound.iter().any(|&b| b) { bound = [true; 3]; }
         let mut cyc: Vec<i32> = vec![];
         for &id in &self.lang_order {
-            if let Some(i) = lang_idx(id) {
-                if name_vk(&self.lang_key[i]) != 0 && !cyc.contains(&id) { cyc.push(id); }
-            }
+            if let Some(i) = lang_idx(id) { if bound[i] && !cyc.contains(&id) { cyc.push(id); } }
         }
-        self.tap_map = tap; self.caps_lang = caps; self.cycle = cyc;
+        self.tap_map = tap; self.caps_lang = caps; self.cycle = cyc; self.chords = chords;
     }
     pub fn no_switch(&self, app: &str) -> bool { !self.no_switch_apps.is_empty() && self.no_switch_apps.iter().any(|a| a == app) }
 }
@@ -126,9 +151,37 @@ pub fn name_vk(n: &str) -> u32 {
     }
 }
 
+/// "Ctrl+Space", "Win+Space", "Alt+1", "Ctrl+Shift", "F9" -> акорд. Одиночні клавіші (LShift, CapsLock...) - не акорди.
+/// Модифікатори: Shift, Ctrl, Alt, Win (без різниці лівий/правий). Лише модифікатори - не менше двох і без Win.
+/// Звичайна клавіша без модифікатора дозволена лише для F1-F24, Pause, Scroll (щоб не перехопити набір тексту).
+pub fn parse_chord(s: &str) -> Option<Chord> {
+    let s = s.trim();
+    if s.is_empty() || name_vk(s) != 0 { return None; }
+    let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+    let (mut mods, mut key) = (0u8, 0u32);
+    for (i, p) in parts.iter().enumerate() {
+        let m = match p.to_lowercase().as_str() { "shift" => M_SHIFT, "ctrl" | "control" => M_CTRL, "alt" => M_ALT, "win" => M_WIN, _ => 0 };
+        if m != 0 {
+            if mods & m != 0 { return None; }
+            mods |= m;
+        } else {
+            if i != parts.len() - 1 { return None; }
+            key = key_vk(p)?;
+            if matches!(key, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0x14) { return None; }
+        }
+    }
+    if key == 0 {
+        if mods.count_ones() < 2 || mods & M_WIN != 0 { return None; }
+    } else if mods == 0 && !(0x70..=0x87).contains(&key) && key != 0x13 && key != 0x91 {
+        return None;
+    }
+    Some(Chord { mods, key })
+}
+
 /// Ім'я клавіші виправлення (як у System.Windows.Forms.Keys) -> VK.
 pub fn key_vk(s: &str) -> Option<u32> {
     let l = s.trim().to_lowercase();
+    if l.len() == 1 && l.as_bytes()[0].is_ascii_digit() { return Some(0x30 + (l.as_bytes()[0] - b'0') as u32); }
     if let Ok(n) = l.parse::<u32>() { return if n > 0 && n < 256 { Some(n) } else { None }; }
     if l.len() == 1 { let c = l.as_bytes()[0]; if c.is_ascii_lowercase() { return Some((c - b'a') as u32 + 0x41); } }
     if l.len() == 2 && l.starts_with('d') { if let Ok(n) = l[1..].parse::<u32>() { return Some(0x30 + n); } }
@@ -173,8 +226,9 @@ fn b(v: bool) -> i32 { v as i32 }
 pub fn save_cfg() {
     let c = cfg();
     let mut s = String::new();
-    s.push_str("; KeylaPlus. Клавіші: CapsLock LShift RShift LCtrl RCtrl LAlt RAlt (порожнє = не використовувати).\r\n[Keys]\r\n");
+    s.push_str("; KeylaPlus. Клавіші мов: CapsLock LShift RShift LCtrl RCtrl LAlt RAlt - одиночне натискання; або акорд: Ctrl+Space, Win+Space, Alt+1, Ctrl+Shift (порожнє = не використовувати).\r\n[Keys]\r\n");
     for i in 0..3 { s.push_str(&format!("{}={}\r\n", LANG_CODES[i], c.lang_key[i])); }
+    s.push_str(&format!("; Наступна мова по колу (порядок LangOrder): клавіша або акорд, напр. Ctrl+Shift. Порожнє - вимкнено.\r\nCycle={}\r\n", c.cycle_key));
     s.push_str(&format!("; Клавіша виправлення: останнє слово, а якщо його немає - виділений текст.\r\nConvert={}\r\n", c.convert_name));
     s.push_str(&format!("; Автовиправлення слів при пробілі (1 - так, 0 - ні).\r\nAuto={}\r\n", b(c.auto)));
     s.push_str(&format!("; Виправляти опечатки на найближче слово зі словника (1 - так, 0 - ні).\r\nTypo={}\r\n", b(c.typo)));
@@ -186,6 +240,7 @@ pub fn save_cfg() {
     s.push_str(&format!("; У полях пароля автоматично вмикати головну мову (1 - так, 0 - ні).\r\nPwdSwitch={}\r\n", b(c.pwd_switch)));
     s.push_str(&format!("; Значок мови в треї: 1 - прапорці, 0 - літери EN/RU/UA.\r\nTrayFlags={}\r\n", b(c.tray_flags)));
     s.push_str(&format!("; Скільки мс найдовше може тривати \"одиночне\" натискання Shift/Ctrl/Alt.\r\nTapMs={}\r\n", c.tap_ms));
+    s.push_str(&format!("; Журнал рішень у KeylaPlus.log поруч з exe (1 - писати, 0 - ні).\r\nDebug={}\r\n", b(c.debug)));
     write_utf8_bom(&ini_path(), &s);
 }
 
@@ -212,6 +267,7 @@ pub fn load_cfg() {
     let mut c = (*cfg()).clone();
     let get = |k: &str| d.get(&k.to_lowercase()).cloned();
     for i in 0..3 { if let Some(v) = get(LANG_CODES[i]) { c.lang_key[i] = v; } }
+    if let Some(v) = get("Cycle") { c.cycle_key = v; }
     if let Some(v) = get("TapMs") { if let Ok(n) = v.parse::<u32>() { if n > 0 { c.tap_ms = n; } } }
     if let Some(v) = get("Auto") { c.auto = v == "1"; }
     if let Some(v) = get("Typo") { c.typo = v == "1"; }
@@ -222,6 +278,7 @@ pub fn load_cfg() {
     if let Some(v) = get("MainPause") { c.main_pause = v == "1"; }
     if let Some(v) = get("MainNoTypo") { c.main_no_typo = v == "1"; }
     if let Some(v) = get("SkipSecure") { c.skip_secure = v == "1"; }
+    if let Some(v) = get("Debug") { c.debug = v == "1"; }
     if let Some(v) = get("NoAutoApps") { c.no_auto_apps = parse_apps(v.split(',')); }
     if let Some(v) = get("NoSwitchApps") { c.no_switch_apps = parse_apps(v.split(',')); }
     if let Some(v) = get("Convert") { if !v.is_empty() { if let Some(vk) = key_vk(&v) { c.convert_vk = vk; c.convert_name = v; } } }
@@ -319,7 +376,9 @@ mod tests {
         assert_eq!(key_vk("Numpad3"), Some(0x63));
         assert_eq!(key_vk("F24"), Some(0x87));
         assert_eq!(key_vk("F25"), None);
-        assert_eq!(key_vk("0"), None);
+        assert_eq!(key_vk("0"), Some(0x30));
+        assert_eq!(key_vk("5"), Some(0x35));
+        assert_eq!(key_vk("19"), Some(19)); // кілька цифр - числовий VK
         assert_eq!(key_vk("256"), None);
         assert_eq!(name_vk("RAlt"), 0xA5);
         assert_eq!(name_vk("nonsense"), 0);
@@ -345,6 +404,38 @@ mod tests {
         assert_eq!(c.prio(), vec![0x419, 0x422]);
     }
     #[test]
+    fn chords_parse() {
+        assert_eq!(parse_chord("Ctrl+Space"), Some(Chord { mods: M_CTRL, key: 0x20 }));
+        assert_eq!(parse_chord(" win + space "), Some(Chord { mods: M_WIN, key: 0x20 }));
+        assert_eq!(parse_chord("Alt+1"), Some(Chord { mods: M_ALT, key: 0x31 }));
+        assert_eq!(parse_chord("Ctrl+Shift"), Some(Chord { mods: M_CTRL | M_SHIFT, key: 0 }));
+        assert_eq!(parse_chord("Ctrl+Alt+F9"), Some(Chord { mods: M_CTRL | M_ALT, key: 0x78 }));
+        assert_eq!(parse_chord("F9"), Some(Chord { mods: 0, key: 0x78 }));
+        for bad in ["", "Space", "a", "Ctrl", "Ctrl+", "+", "Ctrl+Ctrl+A", "Win+Shift", "Ctrl+Space+A", "Ctrl+nonsense", "Ctrl+Shift+Ctrl", "LShift", "CapsLock"] {
+            assert_eq!(parse_chord(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn chords_in_config() {
+        let mut c = Config::default();
+        c.lang_key = ["Ctrl+Space".into(), "".into(), "LCtrl".into()];
+        c.cycle_key = "Ctrl+Shift".into();
+        c.recompute();
+        assert_eq!(c.caps_lang, 0);
+        assert_eq!(c.tap_map, vec![(0xA2, 0x422)]);
+        assert!(c.chords.contains(&(Chord { mods: M_CTRL, key: 0x20 }, Act::Lang(0x409))));
+        assert!(c.chords.contains(&(Chord { mods: M_CTRL | M_SHIFT, key: 0 }, Act::Cycle)));
+        assert_eq!(c.cycle, vec![0x409, 0x422]); // RU без клавіші поза циклом
+        // лише клавіша "по колу": у цикл усі мови
+        c.lang_key = ["".into(), "".into(), "".into()];
+        c.recompute();
+        assert_eq!(c.cycle, vec![0x409, 0x422, 0x419]);
+        // зіпсований акорд - як порожній
+        c.cycle_key = "Ctrl+".into();
+        c.recompute();
+        assert!(c.cycle.is_empty() && c.chords.is_empty());
+    }
+    #[test]
     fn no_switch_empty_means_never() {
         let mut c = Config::default();
         assert!(!c.no_switch("code"));
@@ -364,7 +455,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&d);
         init_dir(d.clone());
         update_cfg(|c| {
-            c.auto = true; c.typo = true; c.tap_ms = 450; c.main_lang = 0x422;
+            c.cycle_key = "Ctrl+Shift".into(); c.lang_key[0] = "Ctrl+Space".into();
+            c.debug = true; c.auto = true; c.typo = true; c.tap_ms = 450; c.main_lang = 0x422;
             c.lang_key[1] = "RShift".into();
             c.lang_order = parse_order("UA, EN, RU");
             c.no_switch_apps = vec!["game".into()];
@@ -373,8 +465,10 @@ mod tests {
         set_cfg(Config::default());
         load_cfg();
         let c = cfg();
-        assert!(c.auto && c.typo && c.tap_ms == 450 && c.main_lang == 0x422);
+        assert!(c.debug && c.auto && c.typo && c.tap_ms == 450 && c.main_lang == 0x422);
         assert_eq!(c.lang_key[1], "RShift");
+        assert_eq!(c.cycle_key, "Ctrl+Shift");
+        assert_eq!(c.lang_key[0], "Ctrl+Space");
         assert_eq!(c.lang_order, vec![0x422, 0x409, 0x419]);
         assert_eq!(c.no_switch_apps, vec!["game"]);
         assert_eq!(c.convert_vk, 0x78);

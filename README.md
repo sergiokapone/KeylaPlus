@@ -22,10 +22,17 @@ The working copy that is actually used lives outside the repo: `D:\Programs\Util
 ## Rust version
 
 - Build: `rs\build.cmd` (cargo, release profile). Exit the running KeylaPlus first, otherwise the exe is locked.
-- Debug log: create an empty `KeylaPlus.debug` next to the exe, decisions go to `KeylaPlus.log`.
+- Debug log: set `Debug=1` in `KeylaPlus.ini` (reload from the tray menu); decisions go to `KeylaPlus.log` next to the exe.
 - Test run without keyboard hooks and with its own single-instance mutex: `KeylaPlus.exe --test [--open=settings|apps|exceptions]`.
 - `--sim`: hooks also accept injected keys (for scripted tests with SendInput); never use it day to day.
 - Unit tests: `cargo test --release` in `rs\`.
 - Updates: tray menu - "Check for updates" downloads `KeylaPlus.exe` from the latest GitHub release and restarts (only on click, nothing is sent by itself). A release must contain an asset named exactly `KeylaPlus.exe` and a tag like `v1.0.1`.
 
 License: [MIT](LICENSE).
+
+## Keys and chords
+
+- `EN=`, `RU=`, `UA=` in `KeylaPlus.ini`: a single key (`CapsLock`, `LShift`, `RShift`, `LCtrl`, `RCtrl`, `LAlt`, `RAlt` - a short tap) or a chord: `Ctrl+Space`, `Win+Space`, `Alt+1`, `Ctrl+Shift` (modifiers `Shift`, `Ctrl`, `Alt`, `Win`, left/right alike). Empty = unused.
+- `Cycle=` (same syntax): one key/chord that switches to the next language in `LangOrder`. If no direct keys are set at all, all three languages take part in the cycle.
+- A chord of modifiers only needs at least two of them (no `Win`), no other key or mouse click in between, and release within `TapMs`. A bare key is allowed only for `F1`-`F24`, `Pause`, `Scroll`.
+- Windows has its own layout hotkeys (`Alt+Shift`, `Ctrl+Shift`, `Win+Space`): turn them off in Windows keyboard settings, otherwise both switch.
