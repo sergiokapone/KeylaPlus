@@ -42,7 +42,10 @@ pub fn parse_release(json: &str) -> Option<Release> {
     None
 }
 
-fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+struct Resp { code: u32, location: String, body: Vec<u8> }
+
+/// follow = false: редиректи не виконуються (потрібен заголовок Location).
+fn http(url: &str, limit: usize, follow: bool) -> Result<Resp, String> {
     let rest = url.strip_prefix("https://").ok_or("лише https")?;
     let (host, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
     unsafe {
@@ -54,23 +57,36 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             let req = WinHttpOpenRequest(con, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
             if req.is_null() { let _ = WinHttpCloseHandle(con); return Err("запит".to_string()); }
             let out = (|| {
+                if !follow {
+                    let v = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+                    WinHttpSetOption(Some(req as *const _), WINHTTP_OPTION_REDIRECT_POLICY, Some(&v)).map_err(|e| format!("параметр: {e}"))?;
+                }
                 let hdr: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
                 WinHttpSendRequest(req, Some(&hdr), None, 0, 0, 0).map_err(|e| format!("надсилання: {e}"))?;
                 WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(|e| format!("відповідь: {e}"))?;
                 let mut code = 0u32;
                 let mut len = 4u32;
                 WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut code as *mut _ as *mut _), &mut len, std::ptr::null_mut()).map_err(|e| format!("код: {e}"))?;
-                if code != 200 { return Err(format!("HTTP {}", code)); }
-                let mut data = vec![];
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let mut n = 0u32;
-                    WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).map_err(|e| format!("читання: {e}"))?;
-                    if n == 0 { break; }
-                    data.extend_from_slice(&buf[..n as usize]);
-                    if data.len() > limit { return Err("завелика відповідь".to_string()); }
+                let mut location = String::new();
+                if !follow {
+                    let mut b = [0u16; 2048];
+                    let mut n = (b.len() * 2) as u32;
+                    if WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, PCWSTR::null(), Some(b.as_mut_ptr() as *mut _), &mut n, std::ptr::null_mut()).is_ok() {
+                        location = String::from_utf16_lossy(&b[..(n as usize / 2).min(b.len())]);
+                    }
                 }
-                Ok(data)
+                let mut data = vec![];
+                if code == 200 {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let mut n = 0u32;
+                        WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).map_err(|e| format!("читання: {e}"))?;
+                        if n == 0 { break; }
+                        data.extend_from_slice(&buf[..n as usize]);
+                        if data.len() > limit { return Err("завелика відповідь".to_string()); }
+                    }
+                }
+                Ok(Resp { code, location, body: data })
             })();
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(con);
@@ -81,9 +97,46 @@ fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-pub fn latest() -> Result<Release, String> {
+fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let r = http(url, limit, true)?;
+    if r.code != 200 { return Err(format!("HTTP {}", r.code)); }
+    Ok(r.body)
+}
+
+fn latest_api() -> Result<Release, String> {
     let b = http_get(&format!("https://api.github.com/repos/{}/releases/latest", REPO), 2 << 20)?;
     parse_release(&String::from_utf8_lossy(&b)).ok_or_else(|| format!("у релізі немає {}", ASSET))
+}
+
+/// "https://github.com/o/r/releases/tag/v1.0.2" -> "v1.0.2"
+pub fn tag_from_location(loc: &str) -> Option<String> {
+    let t = loc.trim().rsplit("/tag/").next()?;
+    if t.is_empty() || t.contains('/') || loc.trim() == t { None } else { Some(t.to_string()) }
+}
+/// Посилання на KeylaPlus.exe зі сторінки expanded_assets (HTML).
+pub fn asset_from_html(html: &str) -> Option<String> {
+    let prefix = format!("/{}/releases/download/", REPO);
+    html.split("href=\"").skip(1).filter_map(|s| s.split('"').next())
+        .find(|h| h.starts_with(&prefix) && h.ends_with(&format!("/{}", ASSET)))
+        .map(|h| format!("https://github.com{}", h.replace("&amp;", "&")))
+}
+
+/// Запасний шлях без api.github.com (анонімний ліміт API - 60 запитів на годину з IP, далі 403):
+/// /releases/latest перенаправляє на /releases/tag/<тег>, а файл береться зі сторінки expanded_assets/<тег>.
+fn latest_web() -> Result<Release, String> {
+    let r = http(&format!("https://github.com/{}/releases/latest", REPO), 1 << 20, false)?;
+    if !(300..400).contains(&r.code) { return Err(format!("HTTP {}", r.code)); }
+    let tag = tag_from_location(&r.location).ok_or("не вдалося визначити тег релізу")?;
+    let html = http_get(&format!("https://github.com/{}/releases/expanded_assets/{}", REPO, tag), 4 << 20)?;
+    let url = asset_from_html(&String::from_utf8_lossy(&html)).ok_or_else(|| format!("у релізі немає {}", ASSET))?;
+    Ok(Release { tag, url })
+}
+
+pub fn latest() -> Result<Release, String> {
+    match latest_api() {
+        Err(e) if e.contains("HTTP 403") || e.contains("HTTP 429") => latest_web().map_err(|e2| format!("{e}; запасний шлях: {e2}")),
+        r => r,
+    }
 }
 
 fn say(owner: isize, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -146,6 +199,19 @@ mod tests {
         assert_eq!(r.url, "https://github.com/o/r/releases/download/v2.1.0/KeylaPlus.exe");
         assert!(parse_release(r#"{"tag_name":"v1","assets":[]}"#).is_none());
     }
+    #[test]
+    fn web_fallback_parsing() {
+        assert_eq!(tag_from_location("https://github.com/o/r/releases/tag/v1.0.2").as_deref(), Some("v1.0.2"));
+        assert_eq!(tag_from_location("https://github.com/o/r/releases"), None);
+        assert_eq!(tag_from_location(""), None);
+        let html = r#"<a href="/sergiokapone/KeylaPlus/releases/download/v1.0.2/KeylaPlus.exe" rel="nofollow"></a><a href="/sergiokapone/KeylaPlus/archive/refs/tags/v1.0.2.zip">"#;
+        assert_eq!(asset_from_html(html).as_deref(), Some("https://github.com/sergiokapone/KeylaPlus/releases/download/v1.0.2/KeylaPlus.exe"));
+        assert_eq!(asset_from_html("<a href=\"/x/y/releases/download/v1/other.zip\">"), None);
+    }
+    /// Мережевий запасний шлях: cargo test --release live_web -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_web() { println!("{:?}", latest_web().map(|r| (r.tag, r.url))); }
     /// Мережевий: cargo test --release live -- --ignored --nocapture
     #[test]
     #[ignore]
