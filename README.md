@@ -9,4 +9,21 @@ Portable layout switcher for Windows (replacement for Keyla) with fixing of text
 - Tray icon shows the current layout (left-click switches layout, double-click opens settings, right-click menu includes pause/resume, quick auto-fix & current-app toggles, ini reload)
 - Settings dialog + `KeylaPlus.ini` next to the exe
 
-Build: run `build.cmd` (uses the stock .NET Framework compiler, nothing to install).
+## Layout of the repo
+
+| Folder | What |
+|---|---|
+| `rs\` | **current version**, Rust on plain Win32 (no .NET), about 3 MB of RAM. `rs\build.cmd` builds it and copies the exe to the working copy |
+| `cs\` | previous C# version (`cs\build.cmd`, stock .NET Framework compiler); same ini / Exceptions.txt format |
+| `KeylaPlus.ico` | icon shared by both |
+
+The working copy that is actually used lives outside the repo: `D:\Programs\Utility\KeylaPlus\` (`KeylaPlus.exe`, `KeylaPlus.ini`, `Exceptions.txt`, log). Building never overwrites the settings.
+
+## Rust version
+
+- Build: `rs\build.cmd` (cargo, release profile). Exit the running KeylaPlus first, otherwise the exe is locked.
+- Debug log: create an empty `KeylaPlus.debug` next to the exe, decisions go to `KeylaPlus.log`.
+- Test run without keyboard hooks and with its own single-instance mutex: `KeylaPlus.exe --test [--open=settings|apps|exceptions]`.
+- `--sim`: hooks also accept injected keys (for scripted tests with SendInput); never use it day to day.
+- Unit tests: `cargo test --release` in `rs\`.
+- Updates: tray menu - "Check for updates" downloads `KeylaPlus.exe` from the latest GitHub release and restarts (only on click, nothing is sent by itself). A release must contain an asset named exactly `KeylaPlus.exe` and a tag like `v1.0.1`.
